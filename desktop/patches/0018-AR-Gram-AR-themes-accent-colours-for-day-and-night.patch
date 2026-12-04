@@ -1,0 +1,217 @@
+From d07dbd333dd71cdf9e56b5cf1a15d0257ee2d963 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:58:42 +0000
+Subject: [PATCH 18/19] AR Gram: AR themes (accent colours for day and night)
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ Telegram/SourceFiles/argram/argram_themes.cpp | 110 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_themes.h   |  14 +++
+ Telegram/SourceFiles/argram/argram_uz.cpp     |   2 +
+ .../ayu/ui/settings/settings_ayu.cpp          |  12 ++
+ 5 files changed, 140 insertions(+)
+ create mode 100644 Telegram/SourceFiles/argram/argram_themes.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_themes.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 834f168..b12e6c6 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -134,6 +134,8 @@ set(ayugram_files
+         argram/argram_speech.h
+         argram/argram_text.cpp
+         argram/argram_text.h
++        argram/argram_themes.cpp
++        argram/argram_themes.h
+         argram/argram_tools.cpp
+         argram/argram_tools.h
+         argram/argram_translit.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_themes.cpp b/Telegram/SourceFiles/argram/argram_themes.cpp
+new file mode 100644
+index 0000000..2ee62ce
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_themes.cpp
+@@ -0,0 +1,110 @@
++/*
++AR Gram for Windows: AR themes — accent colours for the day and night themes
++(Samarkand, Night Tashkent, Cotton, Pomegranate, Teahouse).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_themes.h"
++
++#include "argram/argram_settings.h"
++#include "core/application.h"
++#include "core/core_settings.h"
++#include "storage/localstorage.h"
++#include "window/themes/window_theme.h"
++#include "window/themes/window_themes_embedded.h"
++
++namespace ArGram {
++namespace {
++
++using Window::Theme::EmbeddedType;
++
++struct ArTheme {
++	const char *ru;
++	const char *uz;
++	uint32 light; // accent for the day themes
++	uint32 dark; // accent for the night themes
++};
++
++const ArTheme kThemes[] = {
++	{ "Обычная", "Oddiy", 0, 0 },
++	{ "Самарканд", "Samarqand", 0x1A6FB0, 0xD9A441 },
++	{ "Ночной Ташкент", "Tungi Toshkent", 0x6C5CE7, 0x9B8CFF },
++	{ "Хлопок", "Paxta", 0x2E9E5B, 0x4CB677 },
++	{ "Гранат", "Anor", 0xB3263E, 0xE0566B },
++	{ "Чайхана", "Choyxona", 0x128C8C, 0x2EC4C4 },
++};
++constexpr auto kCount = int(sizeof(kThemes) / sizeof(kThemes[0]));
++
++[[nodiscard]] QColor FromRgb(uint32 rgb) {
++	return QColor((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
++}
++
++[[nodiscard]] bool IsDarkType(EmbeddedType type) {
++	return (type == EmbeddedType::Night) || (type == EmbeddedType::NightGreen);
++}
++
++} // namespace
++
++std::vector<QString> ArThemeNames() {
++	const auto uz = (T(u"Чат"_q) != u"Чат"_q);
++	auto result = std::vector<QString>();
++	for (const auto &theme : kThemes) {
++		result.push_back(QString::fromUtf8(uz ? theme.uz : theme.ru));
++	}
++	return result;
++}
++
++int CurrentArTheme() {
++	const auto index = Value(u"arTheme"_q).toInt();
++	return (index >= 0 && index < kCount) ? index : 0;
++}
++
++void ApplyArTheme(int index) {
++	if (index < 0 || index >= kCount) {
++		return;
++	}
++	SetValue(u"arTheme"_q, QString::number(index));
++	auto &settings = Core::App().settings();
++	auto &colors = settings.themesAccentColors();
++	const auto &theme = kThemes[index];
++	for (const auto type : {
++			EmbeddedType::DayBlue,
++			EmbeddedType::Default,
++			EmbeddedType::Night,
++			EmbeddedType::NightGreen }) {
++		if (!index) {
++			colors.clear(type);
++		} else {
++			colors.set(
++				type,
++				FromRgb(IsDarkType(type) ? theme.dark : theme.light));
++		}
++	}
++	settings.setSystemAccentColorEnabled(false);
++	Local::writeSettings();
++
++	// Apply again the day / night theme in use, now with the new accent.
++	const auto schemes = Window::Theme::EmbeddedThemes();
++	const auto &object = Window::Theme::Background()->themeObject();
++	auto path = QString();
++	for (const auto &scheme : schemes) {
++		if (object.pathAbsolute == scheme.path) {
++			path = scheme.path;
++		}
++	}
++	if (path.isEmpty()) {
++		const auto wanted = Window::Theme::IsNightMode()
++			? EmbeddedType::Night
++			: EmbeddedType::DayBlue;
++		for (const auto &scheme : schemes) {
++			if (scheme.type == wanted) {
++				path = scheme.path;
++			}
++		}
++	}
++	if (!path.isEmpty()) {
++		Window::Theme::ApplyDefaultWithPath(path);
++		Window::Theme::KeepApplied();
++	}
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_themes.h b/Telegram/SourceFiles/argram/argram_themes.h
+new file mode 100644
+index 0000000..e45d374
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_themes.h
+@@ -0,0 +1,14 @@
++/*
++AR Gram for Windows: AR themes — accent colours for the day and night themes
++(Samarkand, Night Tashkent, Cotton, Pomegranate, Teahouse).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace ArGram {
++
++[[nodiscard]] std::vector<QString> ArThemeNames();
++[[nodiscard]] int CurrentArTheme();
++void ApplyArTheme(int index); // 0 = usual colours.
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+index 2a7ee0a..5092a9c 100644
+--- a/Telegram/SourceFiles/argram/argram_uz.cpp
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -52,6 +52,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Остановить чтение"_q, u"Oʻqishni toʻxtatish"_q },
+ 		{ u"Открыть тайно"_q, u"Yashirincha ochish"_q },
+ 		{ u"Открыть чат"_q, u"Chatni ochish"_q },
++		{ u"Оформление"_q, u"Koʻrinish"_q },
+ 		{ u"Очистить"_q, u"Tozalash"_q },
+ 		{ u"Пароль с чата снят"_q, u"Chatdan parol olib tashlandi"_q },
+ 		{ u"Первое сообщение"_q, u"Birinchi xabar"_q },
+@@ -89,6 +90,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Строка в заголовке окна"_q, u"Oyna sarlavhasidagi qator"_q },
+ 		{ u"Суммы в долларах, евро и рублях — в сумах (правый клик по сообщению)"_q, u"Dollar, yevro va rubldagi summalar — soʻmda (xabarni oʻng tugma bilan bosing)"_q },
+ 		{ u"Текст скопирован"_q, u"Matn nusxalandi"_q },
++		{ u"Темы AR"_q, u"AR mavzulari"_q },
+ 		{ u"Убрано из закладок"_q, u"Xatchoʻplardan olib tashlandi"_q },
+ 		{ u"Убрать"_q, u"Olib tashlash"_q },
+ 		{ u"Убрать из закладок"_q, u"Xatchoʻplardan olib tashlash"_q },
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+index fd368e9..9931ac7 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+@@ -9,6 +9,7 @@
+ #include "argram/argram_daily.h"
+ #include "argram/argram_info.h"
+ #include "argram/argram_settings.h"
++#include "argram/argram_themes.h"
+ #include "core/file_utilities.h"
+ #include "mainwindow.h"
+ #include "ui/layers/generic_box.h"
+@@ -737,6 +738,17 @@ void BuildArGram(SectionBuilder &builder, AyuSectionBuilder &ayu) {
+ 		}(),
+ 		.setter = [](int index) { ArGram::SetCity(index); },
+ 	});
++	ayu.addSectionDivider();
++	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Оформление"_q)));
++	ayu.addChooseButton({
++		.id = u"argram/arTheme"_q,
++		.title = rpl::single(ArGram::T(u"Темы AR"_q)),
++		.boxTitle = rpl::single(ArGram::T(u"Темы AR"_q)),
++		.initialSelection = ArGram::CurrentArTheme(),
++		.options = ArGram::ArThemeNames(),
++		.setter = [](int index) { ArGram::ApplyArTheme(index); },
++	});
++
+ 	ayu.addSectionDivider();
+ 	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Новогодний режим"_q)));
+ 	flag(
+-- 
+2.43.0
+

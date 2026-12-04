@@ -1,0 +1,246 @@
+From 05ea098920aae02836a0ed8c26a0ff28be784faa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:49:14 +0000
+Subject: [PATCH 12/19] AR Gram: read messages aloud with Windows voices
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ .../SourceFiles/argram/argram_messages.cpp    |  12 ++
+ Telegram/SourceFiles/argram/argram_speech.cpp | 160 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_speech.h   |  14 ++
+ 4 files changed, 188 insertions(+)
+ create mode 100644 Telegram/SourceFiles/argram/argram_speech.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_speech.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 49e1c03..fcd0db3 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -124,6 +124,8 @@ set(ayugram_files
+         argram/argram_scam.h
+         argram/argram_settings.cpp
+         argram/argram_settings.h
++        argram/argram_speech.cpp
++        argram/argram_speech.h
+         argram/argram_text.cpp
+         argram/argram_text.h
+         argram/argram_tools.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_messages.cpp b/Telegram/SourceFiles/argram/argram_messages.cpp
+index e38a8d0..2406b10 100644
+--- a/Telegram/SourceFiles/argram/argram_messages.cpp
++++ b/Telegram/SourceFiles/argram/argram_messages.cpp
+@@ -9,6 +9,7 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ #include "apiwrap.h"
+ #include "argram/argram_names.h"
+ #include "argram/argram_settings.h"
++#include "argram/argram_speech.h"
+ #include "argram/argram_translit.h"
+ #include "base/unixtime.h"
+ #include "boxes/translate_box.h"
+@@ -309,6 +310,17 @@ void AddMessageActions(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
+ 			}
+ 		}, &st::menuIconCopy);
+ 
++		// Read aloud.
++		if (IsSpeaking()) {
++			menu->addAction(T(u"Остановить чтение"_q), [] {
++				StopSpeaking();
++			}, &st::menuIconMute);
++		} else if (SpeechAvailable()) {
++			menu->addAction(T(u"Прочитать вслух"_q), [=] {
++				Speak(text);
++			}, &st::menuIconUnmute);
++		}
++
+ 		// Translate to Uzbek.
+ 		menu->addAction(T(u"На узбекский"_q), [=] {
+ 			const auto item = findItem();
+diff --git a/Telegram/SourceFiles/argram/argram_speech.cpp b/Telegram/SourceFiles/argram/argram_speech.cpp
+new file mode 100644
+index 0000000..9dc2c7f
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_speech.cpp
+@@ -0,0 +1,160 @@
++/*
++AR Gram for Windows: read a message aloud with the voices of Windows.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_speech.h"
++
++#ifdef Q_OS_WIN
++
++#include "base/platform/win/base_windows_winrt.h"
++
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Foundation.Collections.h>
++#include <winrt/Windows.Media.Core.h>
++#include <winrt/Windows.Media.Playback.h>
++#include <winrt/Windows.Media.SpeechSynthesis.h>
++#include <winrt/Windows.Storage.Streams.h>
++
++namespace ArGram {
++namespace {
++
++using namespace winrt::Windows::Media::Core;
++using namespace winrt::Windows::Media::Playback;
++using namespace winrt::Windows::Media::SpeechSynthesis;
++
++struct SpeechState {
++	SpeechSynthesizer synthesizer = nullptr;
++	MediaPlayer player = nullptr;
++	bool speaking = false;
++	int generation = 0;
++};
++
++SpeechState &State() {
++	static auto result = SpeechState();
++	return result;
++}
++
++[[nodiscard]] bool HasCyrillic(const QString &text) {
++	for (const auto ch : text) {
++		const auto code = ch.unicode();
++		if (code >= 0x0400 && code <= 0x04FF) {
++			return true;
++		}
++	}
++	return false;
++}
++
++[[nodiscard]] VoiceInformation FindVoice(const QString &text) {
++	const auto wanted = HasCyrillic(text)
++		? std::vector<std::wstring>{ L"ru", L"uz", L"kk" }
++		: std::vector<std::wstring>{ L"uz", L"en" };
++	const auto voices = SpeechSynthesizer::AllVoices();
++	for (const auto &prefix : wanted) {
++		for (const auto &voice : voices) {
++			const auto language = std::wstring(voice.Language());
++			if (language.rfind(prefix, 0) == 0) {
++				return voice;
++			}
++		}
++	}
++	return SpeechSynthesizer::DefaultVoice();
++}
++
++} // namespace
++
++bool SpeechAvailable() {
++	static const auto result = base::WinRT::Try([] {
++		return SpeechSynthesizer::AllVoices().Size() > 0;
++	}).value_or(false);
++	return result;
++}
++
++void Speak(const QString &text) {
++	if (text.trimmed().isEmpty() || !SpeechAvailable()) {
++		return;
++	}
++	StopSpeaking();
++	auto &state = State();
++	const auto generation = ++state.generation;
++	base::WinRT::Try([&] {
++		if (!state.synthesizer) {
++			state.synthesizer = SpeechSynthesizer();
++		}
++		if (!state.player) {
++			state.player = MediaPlayer();
++			state.player.MediaEnded([](auto &&, auto &&) {
++				crl::on_main([] {
++					State().speaking = false;
++				});
++			});
++		}
++		state.synthesizer.Voice(FindVoice(text));
++		const auto wide = text.toStdWString();
++		state.synthesizer.SynthesizeTextToStreamAsync(
++			winrt::hstring(wide)
++		).Completed([=](auto &&operation, auto status) {
++			if (status != winrt::Windows::Foundation::AsyncStatus::Completed) {
++				return;
++			}
++			const auto stream = base::WinRT::Try([&] {
++				return operation.GetResults();
++			});
++			if (!stream) {
++				return;
++			}
++			crl::on_main([=, stream = *stream] {
++				auto &state = State();
++				if (state.generation != generation || !state.player) {
++					return;
++				}
++				base::WinRT::Try([&] {
++					state.player.Source(MediaSource::CreateFromStream(
++						stream,
++						stream.ContentType()));
++					state.player.Play();
++					state.speaking = true;
++				});
++			});
++		});
++	});
++}
++
++void StopSpeaking() {
++	auto &state = State();
++	++state.generation;
++	state.speaking = false;
++	if (state.player) {
++		base::WinRT::Try([&] {
++			state.player.Pause();
++			state.player.Source(nullptr);
++		});
++	}
++}
++
++bool IsSpeaking() {
++	return State().speaking;
++}
++
++} // namespace ArGram
++
++#else // Q_OS_WIN
++
++namespace ArGram {
++
++bool SpeechAvailable() {
++	return false;
++}
++
++void Speak(const QString &text) {
++}
++
++void StopSpeaking() {
++}
++
++bool IsSpeaking() {
++	return false;
++}
++
++} // namespace ArGram
++
++#endif // Q_OS_WIN
+diff --git a/Telegram/SourceFiles/argram/argram_speech.h b/Telegram/SourceFiles/argram/argram_speech.h
+new file mode 100644
+index 0000000..331e50e
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_speech.h
+@@ -0,0 +1,14 @@
++/*
++AR Gram for Windows: read a message aloud with the voices of Windows.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace ArGram {
++
++[[nodiscard]] bool SpeechAvailable();
++void Speak(const QString &text);
++void StopSpeaking();
++[[nodiscard]] bool IsSpeaking();
++
++} // namespace ArGram
+-- 
+2.43.0
+

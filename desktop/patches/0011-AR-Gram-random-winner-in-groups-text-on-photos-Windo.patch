@@ -1,0 +1,407 @@
+From 7a52e2339993bba7bbb9dde2a9dd03efbe34fa24 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:48:19 +0000
+Subject: [PATCH 11/19] AR Gram: random winner in groups, text on photos
+ (Windows OCR)
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ Telegram/SourceFiles/argram/argram_menu.cpp   |   8 +
+ Telegram/SourceFiles/argram/argram_tools.cpp  | 154 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_tools.h    |  22 +++
+ .../platform/win/text_recognition_win.cpp     | 116 +++++++++++++
+ .../platform/win/text_recognition_win.h       |  15 +-
+ Telegram/cmake/td_ui.cmake                    |   1 +
+ 7 files changed, 305 insertions(+), 13 deletions(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_tools.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_tools.h
+ create mode 100644 Telegram/SourceFiles/platform/win/text_recognition_win.cpp
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 1959a89..49e1c03 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -126,6 +126,8 @@ set(ayugram_files
+         argram/argram_settings.h
+         argram/argram_text.cpp
+         argram/argram_text.h
++        argram/argram_tools.cpp
++        argram/argram_tools.h
+         argram/argram_translit.cpp
+         argram/argram_translit.h
+         ayu/ayu_worker.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_menu.cpp b/Telegram/SourceFiles/argram/argram_menu.cpp
+index ec9b64f..4cc681f 100644
+--- a/Telegram/SourceFiles/argram/argram_menu.cpp
++++ b/Telegram/SourceFiles/argram/argram_menu.cpp
+@@ -6,6 +6,7 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ 
+ #include "argram/argram_chats.h"
+ #include "argram/argram_settings.h"
++#include "argram/argram_tools.h"
+ #include "data/data_peer.h"
+ #include "data/data_session.h"
+ #include "history/history.h"
+@@ -133,6 +134,13 @@ void AddHistoryActions(
+ 	}
+ 	AddHideAction(peer, controller, addAction);
+ 	AddLockAction(peer, controller, addAction);
++	if (CanPickWinner(peer)) {
++		addAction(T(u"Случайный победитель"_q), [=] {
++			if (const auto strong = weak.get()) {
++				ShowRandomWinner(peer, strong);
++			}
++		}, &st::menuIconGiftPremium);
++	}
+ }
+ 
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_tools.cpp b/Telegram/SourceFiles/argram/argram_tools.cpp
+new file mode 100644
+index 0000000..0cea70b
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_tools.cpp
+@@ -0,0 +1,154 @@
++/*
++AR Gram for Windows: tools — random winner in a group.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_tools.h"
++
++#include "apiwrap.h"
++#include "argram/argram_settings.h"
++#include "base/random.h"
++#include "data/data_channel.h"
++#include "data/data_chat.h"
++#include "data/data_session.h"
++#include "data/data_user.h"
++#include "lang/lang_keys.h"
++#include "main/main_session.h"
++#include "ui/layers/generic_box.h"
++#include "ui/widgets/labels.h"
++#include "window/window_session_controller.h"
++#include "styles/style_layers.h"
++
++namespace ArGram {
++namespace {
++
++constexpr auto kPageSize = 200;
++constexpr auto kMaxPeople = 5000;
++
++struct WinnerState {
++	std::vector<not_null<UserData*>> people;
++	base::flat_set<PeerId> seen;
++};
++
++void AddUsers(
++		not_null<Main::Session*> session,
++		const std::shared_ptr<WinnerState> &state,
++		const MTPVector<MTPUser> &users) {
++	for (const auto &data : users.v) {
++		const auto user = session->data().processUser(data);
++		if (user->isBot()
++			|| user->isSelf()
++			|| user->isInaccessible()
++			|| state->seen.contains(user->id)) {
++			continue;
++		}
++		state->seen.emplace(user->id);
++		state->people.push_back(user);
++	}
++}
++
++void ShowResult(
++		base::weak_ptr<Window::SessionController> weak,
++		const std::shared_ptr<WinnerState> &state) {
++	const auto controller = weak.get();
++	if (!controller) {
++		return;
++	}
++	if (state->people.empty()) {
++		controller->showToast(T(u"Не удалось получить список участников"_q));
++		return;
++	}
++	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(T(u"Случайный победитель"_q)));
++		const auto label = box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			QString(),
++			st::boxLabel));
++		const auto winner = std::make_shared<UserData*>(nullptr);
++		const auto pick = [=] {
++			const auto &people = state->people;
++			const auto user = people[base::RandomIndex(int(people.size()))];
++			*winner = user;
++			const auto username = user->username();
++			label->setText(QString::fromUtf8("\xF0\x9F\x8E\x89 ")
++				+ user->name()
++				+ (username.isEmpty() ? QString() : (u" (@"_q + username + ')'))
++				+ u"\n\n"_q
++				+ T(u"Выбран из %1 участников"_q).arg(people.size()));
++		};
++		pick();
++		box->addButton(rpl::single(T(u"Ещё раз"_q)), pick);
++		box->addButton(rpl::single(T(u"Профиль"_q)), [=] {
++			const auto strong = weak.get();
++			if (strong && *winner) {
++				strong->showPeerInfo(not_null<PeerData*>(*winner));
++				box->closeBox();
++			}
++		});
++		box->addLeftButton(tr::lng_close(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
++void LoadPage(
++		not_null<ChannelData*> channel,
++		base::weak_ptr<Window::SessionController> weak,
++		std::shared_ptr<WinnerState> state,
++		int offset) {
++	const auto session = &channel->session();
++	session->api().request(MTPchannels_GetParticipants(
++		channel->inputChannel(),
++		MTP_channelParticipantsRecent(),
++		MTP_int(offset),
++		MTP_int(kPageSize),
++		MTP_long(0)
++	)).done([=](const MTPchannels_ChannelParticipants &result) {
++		auto next = 0;
++		result.match([&](const MTPDchannels_channelParticipants &data) {
++			AddUsers(session, state, data.vusers());
++			const auto got = int(data.vparticipants().v.size());
++			if (got > 0
++				&& offset + got < data.vcount().v
++				&& offset + got < kMaxPeople) {
++				next = offset + got;
++			}
++		}, [](const MTPDchannels_channelParticipantsNotModified &) {
++		});
++		if (next) {
++			LoadPage(channel, weak, state, next);
++		} else {
++			ShowResult(weak, state);
++		}
++	}).fail([=] {
++		ShowResult(weak, state);
++	}).send();
++}
++
++} // namespace
++
++bool CanPickWinner(not_null<PeerData*> peer) {
++	return peer->isChat() || peer->isMegagroup();
++}
++
++void ShowRandomWinner(
++		not_null<PeerData*> peer,
++		not_null<Window::SessionController*> controller) {
++	const auto weak = base::make_weak(controller);
++	const auto state = std::make_shared<WinnerState>();
++	controller->showToast(T(u"Собираю список участников…"_q));
++	if (const auto channel = peer->asMegagroup()) {
++		LoadPage(channel, weak, state, 0);
++	} else if (const auto chat = peer->asChat()) {
++		const auto session = &chat->session();
++		session->api().request(MTPmessages_GetFullChat(
++			chat->inputChat()
++		)).done([=](const MTPmessages_ChatFull &result) {
++			AddUsers(session, state, result.data().vusers());
++			ShowResult(weak, state);
++		}).fail([=] {
++			ShowResult(weak, state);
++		}).send();
++	}
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_tools.h b/Telegram/SourceFiles/argram/argram_tools.h
+new file mode 100644
+index 0000000..2e02d9c
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_tools.h
+@@ -0,0 +1,22 @@
++/*
++AR Gram for Windows: tools — random winner in a group.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++class PeerData;
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++[[nodiscard]] bool CanPickWinner(not_null<PeerData*> peer);
++
++// Group ⋮ → «Случайный победитель»: a random member (no bots, not you).
++void ShowRandomWinner(
++	not_null<PeerData*> peer,
++	not_null<Window::SessionController*> controller);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/platform/win/text_recognition_win.cpp b/Telegram/SourceFiles/platform/win/text_recognition_win.cpp
+new file mode 100644
+index 0000000..0e1ecbd
+--- /dev/null
++++ b/Telegram/SourceFiles/platform/win/text_recognition_win.cpp
+@@ -0,0 +1,116 @@
++/*
++AR Gram for Windows: text on photos (OCR) with the Windows OCR engine
++(Windows.Media.Ocr), shown by the existing «select text on photo» UI.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "platform/win/text_recognition_win.h"
++
++#include "base/platform/win/base_windows_winrt.h"
++#include "ui/style/style_core.h"
++
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Foundation.Collections.h>
++#include <winrt/Windows.Globalization.h>
++#include <winrt/Windows.Graphics.Imaging.h>
++#include <winrt/Windows.Media.Ocr.h>
++#include <winrt/Windows.Storage.Streams.h>
++
++namespace Platform {
++namespace TextRecognition {
++namespace {
++
++using namespace winrt::Windows::Globalization;
++using namespace winrt::Windows::Graphics::Imaging;
++using namespace winrt::Windows::Media::Ocr;
++using namespace winrt::Windows::Storage::Streams;
++
++[[nodiscard]] OcrEngine CreateEngine() {
++	if (auto engine = OcrEngine::TryCreateFromUserProfileLanguages()) {
++		return engine;
++	}
++	for (const auto tag : { L"ru", L"en-US", L"en" }) {
++		const auto language = Language(tag);
++		if (OcrEngine::IsLanguageSupported(language)) {
++			if (auto engine = OcrEngine::TryCreateFromLanguage(language)) {
++				return engine;
++			}
++		}
++	}
++	return nullptr;
++}
++
++} // namespace
++
++bool IsAvailable() {
++	static const auto result = base::WinRT::Try([] {
++		return OcrEngine::AvailableRecognizerLanguages().Size() > 0;
++	}).value_or(false);
++	return result;
++}
++
++Result RecognizeText(const QImage &image) {
++	auto result = Result();
++	if (image.isNull() || !IsAvailable()) {
++		return result;
++	}
++	const auto maxSize = int(OcrEngine::MaxImageDimension());
++	auto source = image;
++	if (source.width() > maxSize || source.height() > maxSize) {
++		source = source.scaled(
++			maxSize,
++			maxSize,
++			Qt::KeepAspectRatio,
++			Qt::SmoothTransformation);
++	}
++	source = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
++	const auto scaleX = double(image.width()) / source.width();
++	const auto scaleY = double(image.height()) / source.height();
++
++	const auto success = base::WinRT::Try([&] {
++		const auto engine = CreateEngine();
++		if (!engine) {
++			return;
++		}
++		auto writer = DataWriter();
++		for (auto y = 0; y != source.height(); ++y) {
++			const auto line = source.constScanLine(y);
++			writer.WriteBytes(winrt::array_view<const uint8_t>(
++				line,
++				line + source.width() * 4));
++		}
++		const auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(
++			writer.DetachBuffer(),
++			BitmapPixelFormat::Bgra8,
++			source.width(),
++			source.height(),
++			BitmapAlphaMode::Premultiplied);
++		const auto ocr = engine.RecognizeAsync(bitmap).get();
++		const auto convert = [&](const winrt::Windows::Foundation::Rect &r) {
++			return QRect(
++				style::ConvertScale(r.X * scaleX),
++				style::ConvertScale(r.Y * scaleY),
++				style::ConvertScale(r.Width * scaleX),
++				style::ConvertScale(r.Height * scaleY));
++		};
++		for (const auto &line : ocr.Lines()) {
++			auto rect = QRect();
++			for (const auto &word : line.Words()) {
++				rect = rect.united(convert(word.BoundingRect()));
++			}
++			const auto text = QString::fromWCharArray(
++				line.Text().c_str(),
++				int(line.Text().size()));
++			if (!text.isEmpty() && !rect.isEmpty()) {
++				result.items.push_back({ text, rect, {} });
++			}
++		}
++		result.success = true;
++	});
++	if (!success) {
++		result = Result();
++	}
++	return result;
++}
++
++} // namespace TextRecognition
++} // namespace Platform
+diff --git a/Telegram/SourceFiles/platform/win/text_recognition_win.h b/Telegram/SourceFiles/platform/win/text_recognition_win.h
+index d2d05be..3048bc8 100644
+--- a/Telegram/SourceFiles/platform/win/text_recognition_win.h
++++ b/Telegram/SourceFiles/platform/win/text_recognition_win.h
+@@ -9,16 +9,5 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "platform/platform_text_recognition.h"
+ 
+-namespace Platform {
+-namespace TextRecognition {
+-
+-inline bool IsAvailable() {
+-	return false;
+-}
+-
+-inline Result RecognizeText(const QImage &image) {
+-	return {};
+-}
+-
+-} // namespace TextRecognition
+-} // namespace Platform
+\ No newline at end of file
++// AR Gram: text recognition with the Windows OCR engine
++// (see text_recognition_win.cpp).
+diff --git a/Telegram/cmake/td_ui.cmake b/Telegram/cmake/td_ui.cmake
+index e2a23f1..f428aa1 100644
+--- a/Telegram/cmake/td_ui.cmake
++++ b/Telegram/cmake/td_ui.cmake
+@@ -326,6 +326,7 @@ PRIVATE
+     platform/mac/text_recognition_mac.mm
+     platform/win/current_geo_location_win.cpp
+     platform/win/current_geo_location_win.h
++    platform/win/text_recognition_win.cpp
+     platform/win/text_recognition_win.h
+     platform/platform_file_bookmark.h
+     platform/platform_current_geo_location.h
+-- 
+2.43.0
+

@@ -1,0 +1,187 @@
+From e28d0de4d94702d5d433b050973377b2350163cb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:50:36 +0000
+Subject: [PATCH 13/19] AR Gram: own texts in Uzbek when the app language is
+ Uzbek
+
+---
+ Telegram/CMakeLists.txt                       |  2 +
+ Telegram/SourceFiles/argram/argram_names.cpp  |  3 +-
+ .../SourceFiles/argram/argram_settings.cpp    | 11 ++-
+ Telegram/SourceFiles/argram/argram_uz.cpp     | 86 +++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_uz.h       | 14 +++
+ 5 files changed, 113 insertions(+), 3 deletions(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_uz.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_uz.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index fcd0db3..4621ae4 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -132,6 +132,8 @@ set(ayugram_files
+         argram/argram_tools.h
+         argram/argram_translit.cpp
+         argram/argram_translit.h
++        argram/argram_uz.cpp
++        argram/argram_uz.h
+         ayu/ayu_worker.cpp
+         ayu/ayu_worker.h
+         ayu/ayu_url_handlers.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_names.cpp b/Telegram/SourceFiles/argram/argram_names.cpp
+index 6bb1371..f973823 100644
+--- a/Telegram/SourceFiles/argram/argram_names.cpp
++++ b/Telegram/SourceFiles/argram/argram_names.cpp
+@@ -72,8 +72,7 @@ QString FormerNamesText(PeerId peer) {
+ 		const auto date = QDateTime::fromSecsSinceEpoch(when).date();
+ 		parts.push_back(name
+ 			+ u" ("_q
+-			+ T(u"до "_q)
+-			+ date.toString(u"dd.MM.yyyy"_q)
++			+ T(u"до %1"_q).arg(date.toString(u"dd.MM.yyyy"_q))
+ 			+ ')');
+ 	}
+ 	return parts.join(u", "_q);
+diff --git a/Telegram/SourceFiles/argram/argram_settings.cpp b/Telegram/SourceFiles/argram/argram_settings.cpp
+index a8368a9..072a2b5 100644
+--- a/Telegram/SourceFiles/argram/argram_settings.cpp
++++ b/Telegram/SourceFiles/argram/argram_settings.cpp
+@@ -4,6 +4,9 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ */
+ #include "argram/argram_settings.h"
+ 
++#include "argram/argram_uz.h"
++#include "lang/lang_instance.h"
++
+ #include "settings.h"
+ 
+ #include <QtCore/QFile>
+@@ -122,7 +125,13 @@ std::vector<PeerId> List(const base::flat_set<uint64> &set) {
+ } // namespace
+ 
+ QString T(const QString &ru) {
+-	return ru;
++	// Uzbek texts when the app language is Uzbek.
++	if (!Lang::GetInstance().id().startsWith(u"uz"_q)) {
++		return ru;
++	}
++	const auto &texts = UzbekTexts();
++	const auto i = texts.find(ru);
++	return (i != end(texts)) ? i->second : ru;
+ }
+ 
+ bool IsChatGhost(PeerId peer) {
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+new file mode 100644
+index 0000000..6b2dd56
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -0,0 +1,86 @@
++/*
++AR Gram for Windows: Uzbek (Latin) texts for AR Gram's own features.
++Keys are the Russian originals. Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_uz.h"
++
++namespace ArGram {
++
++const base::flat_map<QString, QString> &UzbekTexts() {
++	static const auto result = base::flat_map<QString, QString>{
++		{ u"AR Gram: подтвердите, что это вы"_q, u"AR Gram: bu siz ekaningizni tasdiqlang"_q },
++		{ u"PIN-код (минимум 4 цифры)"_q, u"PIN-kod (kamida 4 ta raqam)"_q },
++		{ u"Без Premium и звёзд (после перезапуска)"_q, u"Premium va yulduzlarsiz (qayta ishga tushirilgandan keyin)"_q },
++		{ u"В закладки"_q, u"Xatchoʻplarga"_q },
++		{ u"Введите PIN-код AR Gram"_q, u"AR Gram PIN-kodini kiriting"_q },
++		{ u"Видно только вам, вместо «%1» в группах."_q, u"Faqat sizga koʻrinadi, guruhlarda «%1» oʻrniga."_q },
++		{ u"Вы ещё не переписывались"_q, u"Hali yozishmagansiz"_q },
++		{ u"Выбран из %1 участников"_q, u"%1 ta ishtirokchi orasidan tanlandi"_q },
++		{ u"Выделять его сообщения ⭐"_q, u"Uning xabarlarini ajratib koʻrsatish ⭐"_q },
++		{ u"Выключить призрак в этом чате"_q, u"Bu chatda arvohni oʻchirish"_q },
++		{ u"Добавлено в закладки (меню ☰ → «Закладки»)"_q, u"Xatchoʻplarga qoʻshildi (☰ menyu → «Xatchoʻplar»)"_q },
++		{ u"Ещё раз"_q, u"Yana bir bor"_q },
++		{ u"Завтра в 9:00"_q, u"Ertaga soat 9:00 da"_q },
++		{ u"Закладки"_q, u"Xatchoʻplar"_q },
++		{ u"Закладок пока нет. Правый клик по сообщению → «В закладки»."_q, u"Hozircha xatchoʻplar yoʻq. Xabarni oʻng tugma bilan bosing → «Xatchoʻplarga»."_q },
++		{ u"Закреплено в AR Gram (сверх лимита Telegram)"_q, u"AR Gram’da qadaldi (Telegram chegarasidan tashqari)"_q },
++		{ u"Закрыть чат паролем"_q, u"Chatni parol bilan yopish"_q },
++		{ u"Имя"_q, u"Ism"_q },
++		{ u"Копировать"_q, u"Nusxalash"_q },
++		{ u"На узбекский"_q, u"Oʻzbekchaga"_q },
++		{ u"Написать по номеру"_q, u"Raqam orqali yozish"_q },
++		{ u"Напоминание: "_q, u"Eslatma: "_q },
++		{ u"Напомнить"_q, u"Eslatish"_q },
++		{ u"Напомню в «Избранном» "_q, u"«Saqlanganlar»da eslataman: "_q },
++		{ u"Не выделять его сообщения"_q, u"Uning xabarlarini ajratmaslik"_q },
++		{ u"Не скрывать чат"_q, u"Chatni yashirmaslik"_q },
++		{ u"Не удалось получить список участников"_q, u"Ishtirokchilar roʻyxatini olib boʻlmadi"_q },
++		{ u"Номер, например 90 123 45 67"_q, u"Raqam, masalan 90 123 45 67"_q },
++		{ u"Остановить чтение"_q, u"Oʻqishni toʻxtatish"_q },
++		{ u"Открыть тайно"_q, u"Yashirincha ochish"_q },
++		{ u"Открыть чат"_q, u"Chatni ochish"_q },
++		{ u"Очистить"_q, u"Tozalash"_q },
++		{ u"Пароль с чата снят"_q, u"Chatdan parol olib tashlandi"_q },
++		{ u"Первое сообщение"_q, u"Birinchi xabar"_q },
++		{ u"Перевести на английский"_q, u"Inglizchaga tarjima qilish"_q },
++		{ u"Перевести на русский"_q, u"Ruschaga tarjima qilish"_q },
++		{ u"Перевести на узбекский"_q, u"Oʻzbekchaga tarjima qilish"_q },
++		{ u"Повторите PIN-код"_q, u"PIN-kodni takrorlang"_q },
++		{ u"Предупреждать о мошенниках в чатах с незнакомыми"_q, u"Notanishlar bilan chatlarda firibgarlardan ogohlantirish"_q },
++		{ u"При наборе o' и g' сами превращаются в oʻ и gʻ"_q, u"Yozayotganda o' va g' oʻzi oʻ va gʻ ga aylanadi"_q },
++		{ u"Придумайте PIN-код AR Gram"_q, u"AR Gram uchun PIN-kod oʻylab toping"_q },
++		{ u"Призрак в этом чате"_q, u"Bu chatda arvoh"_q },
++		{ u"Призрак в этом чате включён: прочтение не отправляется"_q, u"Bu chatda arvoh yoqildi: «oʻqildi» yuborilmaydi"_q },
++		{ u"Призрак в этом чате выключен"_q, u"Bu chatda arvoh oʻchirildi"_q },
++		{ u"Профиль"_q, u"Profil"_q },
++		{ u"Прочитать вслух"_q, u"Ovoz chiqarib oʻqish"_q },
++		{ u"Раньше"_q, u"Avval"_q },
++		{ u"Своё имя"_q, u"Oʻz ismingiz"_q },
++		{ u"Своё имя для человека"_q, u"Odamga oʻz ismingizni berish"_q },
++		{ u"Скрывать «вступил / вышел» в группах"_q, u"Guruhlarda «qoʻshildi / chiqdi» xabarlarini yashirish"_q },
++		{ u"Скрытые чаты показаны до сворачивания AR Gram"_q, u"Yashirin chatlar AR Gram yigʻilguncha koʻrsatiladi"_q },
++		{ u"Скрытые чаты снова скрыты"_q, u"Yashirin chatlar yana berkitildi"_q },
++		{ u"Скрытых чатов нет. Скрыть чат: правый клик по чату → «Скрыть чат»."_q, u"Yashirin chatlar yoʻq. Chatni yashirish: chatni oʻng tugma bilan bosing → «Chatni yashirish»."_q },
++		{ u"Скрыть чат"_q, u"Chatni yashirish"_q },
++		{ u"Случайный победитель"_q, u"Tasodifiy gʻolib"_q },
++		{ u"Снять пароль с чата"_q, u"Chatdan parolni olib tashlash"_q },
++		{ u"Собираю список участников…"_q, u"Ishtirokchilar roʻyxati yigʻilmoqda…"_q },
++		{ u"Текст скопирован"_q, u"Matn nusxalandi"_q },
++		{ u"Убрано из закладок"_q, u"Xatchoʻplardan olib tashlandi"_q },
++		{ u"Убрать"_q, u"Olib tashlash"_q },
++		{ u"Убрать из закладок"_q, u"Xatchoʻplardan olib tashlash"_q },
++		{ u"Функции AR Gram"_q, u"AR Gram funksiyalari"_q },
++		{ u"Чат"_q, u"Chat"_q },
++		{ u"Чат закрыт паролем. Текст скрыт в списке и уведомлениях."_q, u"Chat parol bilan yopildi. Matn roʻyxatda va bildirishnomalarda yashiriladi."_q },
++		{ u"Чат открыт тайно: прочтение не отправляется"_q, u"Chat yashirincha ochildi: «oʻqildi» yuborilmaydi"_q },
++		{ u"Чат скрыт. Показать скрытые: правый клик по призраку над списком чатов."_q, u"Chat yashirildi. Yashirinlarni koʻrsatish: chatlar roʻyxati ustidagi arvohni oʻng tugma bilan bosing."_q },
++		{ u"Через 1 час"_q, u"1 soatdan keyin"_q },
++		{ u"Через 3 часа"_q, u"3 soatdan keyin"_q },
++		{ u"Через неделю"_q, u"Bir haftadan keyin"_q },
++		{ u"до %1"_q, u"%1 gacha"_q },
++		{ u"🔒 Чат закрыт"_q, u"🔒 Chat yopiq"_q },
++	};
++	return result;
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_uz.h b/Telegram/SourceFiles/argram/argram_uz.h
+new file mode 100644
+index 0000000..516156f
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_uz.h
+@@ -0,0 +1,14 @@
++/*
++AR Gram for Windows: Uzbek (Latin) texts for AR Gram's own features.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "base/flat_map.h"
++
++namespace ArGram {
++
++// Russian original -> Uzbek.
++[[nodiscard]] const base::flat_map<QString, QString> &UzbekTexts();
++
++} // namespace ArGram
+-- 
+2.43.0
+

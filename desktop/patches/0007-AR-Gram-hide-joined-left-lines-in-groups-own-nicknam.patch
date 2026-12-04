@@ -1,0 +1,322 @@
+From 9fe4f87213431f984d8488d624ae7398b41f2db2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:41:04 +0000
+Subject: [PATCH 07/19] AR Gram: hide joined/left lines in groups, own
+ nicknames and highlighted people
+
+---
+ .../SourceFiles/argram/argram_messages.cpp    | 81 +++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_names.cpp  | 47 +++++++++++
+ Telegram/SourceFiles/argram/argram_names.h    | 10 +++
+ .../ayu/utils/telegram_helpers.cpp            |  6 ++
+ Telegram/SourceFiles/history/history_item.cpp |  8 ++
+ Telegram/SourceFiles/history/history_item.h   |  4 +
+ .../history/view/history_view_message.cpp     |  9 ++-
+ 7 files changed, 162 insertions(+), 3 deletions(-)
+
+diff --git a/Telegram/SourceFiles/argram/argram_messages.cpp b/Telegram/SourceFiles/argram/argram_messages.cpp
+index 71c5060..e38a8d0 100644
+--- a/Telegram/SourceFiles/argram/argram_messages.cpp
++++ b/Telegram/SourceFiles/argram/argram_messages.cpp
+@@ -7,6 +7,7 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ 
+ #include "api/api_common.h"
+ #include "apiwrap.h"
++#include "argram/argram_names.h"
+ #include "argram/argram_settings.h"
+ #include "argram/argram_translit.h"
+ #include "base/unixtime.h"
+@@ -16,11 +17,13 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ #include "data/data_user.h"
+ #include "history/history.h"
+ #include "history/history_item.h"
++#include "history/view/history_view_element.h"
+ #include "lang/lang_keys.h"
+ #include "main/main_session.h"
+ #include "ui/layers/generic_box.h"
+ #include "ui/text/text_utilities.h"
+ #include "ui/widgets/buttons.h"
++#include "ui/widgets/fields/input_field.h"
+ #include "ui/widgets/labels.h"
+ #include "ui/widgets/popup_menu.h"
+ #include "ui/widgets/menu/menu_add_action_callback.h"
+@@ -139,6 +142,59 @@ void ShowConvertedBox(not_null<HistoryItem*> item) {
+ 	}));
+ }
+ 
++void RelayoutSender(not_null<History*> history, PeerId sender) {
++	for (const auto &block : history->blocks) {
++		for (const auto &view : block->messages) {
++			const auto from = view->data()->from();
++			if (from->id == sender) {
++				history->owner().requestViewResize(view.get());
++			}
++		}
++	}
++}
++
++void ShowNicknameBox(not_null<History*> history, not_null<PeerData*> sender) {
++	const auto window = history->session().tryResolveWindow();
++	if (!window) {
++		return;
++	}
++	const auto senderId = sender->id;
++	const auto realName = sender->name();
++	window->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(T(u"Своё имя"_q)));
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			T(u"Видно только вам, вместо «%1» в группах."_q).arg(realName),
++			st::boxLabel));
++		const auto field = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			rpl::single(T(u"Имя"_q)),
++			Nickname(senderId)));
++		field->setMaxLength(64);
++		box->setFocusCallback([=] {
++			field->setFocusFast();
++		});
++		const auto save = [=] {
++			SetNickname(senderId, field->getLastText());
++			RelayoutSender(history, senderId);
++			box->closeBox();
++		};
++		field->submits() | rpl::on_next(save, field->lifetime());
++		box->addButton(tr::lng_settings_save(), save);
++		if (!Nickname(senderId).isEmpty()) {
++			box->addLeftButton(rpl::single(T(u"Убрать"_q)), [=] {
++				SetNickname(senderId, QString());
++				RelayoutSender(history, senderId);
++				box->closeBox();
++			});
++		}
++		box->addButton(tr::lng_cancel(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
+ } // namespace
+ 
+ void ForceNextTranslateTo(LanguageId language) {
+@@ -220,6 +276,31 @@ void AddMessageActions(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
+ 		},
+ 		&st::menuIconFave);
+ 
++	// Own nickname and highlight for people in groups.
++	const auto history = item->history();
++	const auto sender = item->from();
++	if (!history->peer->isUser()
++		&& !history->peer->isBroadcast()
++		&& sender->isUser()
++		&& !sender->isSelf()) {
++		const auto senderId = sender->id;
++		menu->addAction(T(u"Своё имя для человека"_q), [=] {
++			if (const auto sender = session->data().peerLoaded(senderId)) {
++				ShowNicknameBox(history, sender);
++			}
++		}, &st::menuIconEdit);
++		const auto highlighted = IsHighlighted(senderId);
++		menu->addAction(
++			highlighted
++				? T(u"Не выделять его сообщения"_q)
++				: T(u"Выделять его сообщения ⭐"_q),
++			[=] {
++				SetHighlighted(senderId, !highlighted);
++				RelayoutSender(history, senderId);
++			},
++			&st::menuIconFave);
++	}
++
+ 	if (!text.trimmed().isEmpty()) {
+ 		// Latin <-> Cyrillic.
+ 		menu->addAction(ConvertScriptTitle(text), [=] {
+diff --git a/Telegram/SourceFiles/argram/argram_names.cpp b/Telegram/SourceFiles/argram/argram_names.cpp
+index 1873a4f..cb6412c 100644
+--- a/Telegram/SourceFiles/argram/argram_names.cpp
++++ b/Telegram/SourceFiles/argram/argram_names.cpp
+@@ -14,6 +14,16 @@ namespace {
+ 
+ constexpr auto kMaxNames = 20;
+ 
++int Version = 0;
++
++[[nodiscard]] QString NickKey(PeerId peer) {
++	return u"nick:"_q + QString::number(peer.value);
++}
++
++[[nodiscard]] QString HighlightKey(PeerId peer) {
++	return u"highlight:"_q + QString::number(peer.value);
++}
++
+ [[nodiscard]] QString Key(PeerId peer) {
+ 	return u"names:"_q + QString::number(peer.value);
+ }
+@@ -57,4 +67,41 @@ QString FormerNamesText(PeerId peer) {
+ 	return parts.join(u", "_q);
+ }
+ 
++QString Nickname(PeerId peer) {
++	return peer ? Value(NickKey(peer)) : QString();
++}
++
++void SetNickname(PeerId peer, const QString &nickname) {
++	if (!peer) {
++		return;
++	}
++	SetValue(NickKey(peer), nickname.trimmed());
++	++Version;
++}
++
++bool IsHighlighted(PeerId peer) {
++	return peer && Flag(HighlightKey(peer), false);
++}
++
++void SetHighlighted(PeerId peer, bool highlighted) {
++	if (!peer) {
++		return;
++	}
++	SetFlag(HighlightKey(peer), highlighted);
++	++Version;
++}
++
++int NicknamesVersion() {
++	return Version;
++}
++
++QString DisplayName(PeerId peer, const QString &name) {
++	const auto nickname = Nickname(peer);
++	auto result = nickname.isEmpty() ? name : nickname;
++	if (IsHighlighted(peer)) {
++		result = QString::fromUtf8("\xE2\xAD\x90 ") + result;
++	}
++	return result;
++}
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_names.h b/Telegram/SourceFiles/argram/argram_names.h
+index 07acd21..354443d 100644
+--- a/Telegram/SourceFiles/argram/argram_names.h
++++ b/Telegram/SourceFiles/argram/argram_names.h
+@@ -12,4 +12,14 @@ void RememberName(PeerId peer, const QString &oldName);
+ // «Иван Петров (до 03.12.2026), Ваня (до 01.11.2026)» or empty.
+ [[nodiscard]] QString FormerNamesText(PeerId peer);
+ 
++// Own nicknames and highlighted people (shown as sender names in groups).
++[[nodiscard]] QString Nickname(PeerId peer);
++void SetNickname(PeerId peer, const QString &nickname);
++[[nodiscard]] bool IsHighlighted(PeerId peer);
++void SetHighlighted(PeerId peer, bool highlighted);
++// Grows on every nickname / highlight change.
++[[nodiscard]] int NicknamesVersion();
++// Nickname (or the real name), with «⭐» for highlighted people.
++[[nodiscard]] QString DisplayName(PeerId peer, const QString &name);
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/ayu/utils/telegram_helpers.cpp b/Telegram/SourceFiles/ayu/utils/telegram_helpers.cpp
+index 5d80efc..bb4393a 100644
+--- a/Telegram/SourceFiles/ayu/utils/telegram_helpers.cpp
++++ b/Telegram/SourceFiles/ayu/utils/telegram_helpers.cpp
+@@ -18,6 +18,7 @@
+ #include "ayu/ui/boxes/donate_info_box.h"
+ #include "ayu/ui/toasts.h"
+ #include "ayu/utils/rc_manager.h"
++#include "argram/argram_settings.h"
+ #include "core/core_settings.h"
+ #include "core/application.h"
+ #include "base/unixtime.h"
+@@ -298,6 +299,11 @@ bool isMessageHidden(const not_null<HistoryItem*> item) {
+ 	if (AyuState::isHidden(item)) {
+ 		return true;
+ 	}
++	if (item->isArJoinLeave()
++		&& !item->history()->peer->isUser()
++		&& ArGram::Flag(u"hideJoinLeave"_q, true)) {
++		return true; // AR Gram: hide «joined / left» lines in groups.
++	}
+ 
+ 	return FiltersController::filtered(item);
+ }
+diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
+index 3f9ecd1..b1ed978 100644
+--- a/Telegram/SourceFiles/history/history_item.cpp
++++ b/Telegram/SourceFiles/history/history_item.cpp
+@@ -7993,6 +7993,14 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
+ }
+ 
+ void HistoryItem::processAction(const MTPMessageAction &action) {
++	{ // AR Gram: remember «joined / left» lines to hide them in groups.
++		const auto type = action.type();
++		_arJoinLeave = (type == mtpc_messageActionChatAddUser)
++			|| (type == mtpc_messageActionChatDeleteUser)
++			|| (type == mtpc_messageActionChatJoinedByLink)
++			|| (type == mtpc_messageActionChatJoinedByRequest)
++			|| (type == mtpc_messageActionChatJoinedViaCommunity);
++	}
+ 	action.match([&](const MTPDmessageActionChatAddUser &data) {
+ 		if (const auto channel = _history->peer->asMegagroup()) {
+ 			const auto selfUserId = _history->session().userId();
+diff --git a/Telegram/SourceFiles/history/history_item.h b/Telegram/SourceFiles/history/history_item.h
+index 8eb5502..ee64d15 100644
+--- a/Telegram/SourceFiles/history/history_item.h
++++ b/Telegram/SourceFiles/history/history_item.h
+@@ -398,6 +398,9 @@ public:
+ 	[[nodiscard]] bool needCheck() const;
+ 
+ 	[[nodiscard]] bool isService() const;
++	[[nodiscard]] bool isArJoinLeave() const { // AR Gram
++		return _arJoinLeave;
++	}
+ 	void applyEdition(HistoryMessageEdition &&edition);
+ 	void applyChanges(not_null<Data::Story*> story);
+ 
+@@ -829,6 +832,7 @@ private:
+ 
+ 	bool _deleted = false;
+ 	bool _deletedAnimated = false;
++	bool _arJoinLeave = false; // AR Gram: «вступил/вышел» service line
+ 
+ 	TimeId _date = 0;
+ 	TimeId _ttlDestroyAt = 0;
+diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegram/SourceFiles/history/view/history_view_message.cpp
+index 9c0462e..368667e 100644
+--- a/Telegram/SourceFiles/history/view/history_view_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_message.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/view/history_view_message.h"
+ 
++#include "argram/argram_names.h"
+ #include "api/api_suggest_post.h"
+ #include "api/api_transcribes.h"
+ #include "base/options.h"
+@@ -1932,7 +1933,8 @@ void Message::draw(Painter &p, const PaintContext &context) const {
+ 	}
+ 	if (bubble) {
+ 		const auto from = displayFromName() ? displayFrom() : nullptr;
+-		if (from && (_fromNameVersion < from->nameVersion())) {
++		if (from && (_fromNameVersion
++				< from->nameVersion() + ArGram::NicknamesVersion())) {
+ 			fromNameUpdated(g.width());
+ 		}
+ 		const auto simple = Ui::SimpleBubble{
+@@ -5579,12 +5581,13 @@ void Message::validateFromNameText(PeerData *from) const {
+ 		}
+ 		return;
+ 	}
+-	const auto version = from->nameVersion();
++	// AR Gram: own nicknames and highlighted people.
++	const auto version = from->nameVersion() + ArGram::NicknamesVersion();
+ 	if (_fromNameVersion < version) {
+ 		_fromNameVersion = version;
+ 		_fromName.setText(
+ 			st::msgNameStyle,
+-			from->name(),
++			ArGram::DisplayName(from->id, from->name()),
+ 			Ui::NameTextOptions());
+ 	}
+ 	if (from->isPremium()
+-- 
+2.43.0
+

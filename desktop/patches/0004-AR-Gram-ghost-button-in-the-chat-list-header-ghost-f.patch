@@ -1,0 +1,1247 @@
+From 56a695aafeddf039e2b371e952381995caa4dbf0 Mon Sep 17 00:00:00 2001
+From: AR Gram <argram@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:32:07 +0000
+Subject: [PATCH 04/19] AR Gram: ghost button in the chat list header, ghost
+ for one chat, open secretly, chats under a password (Windows Hello / PIN),
+ hidden chats
+
+---
+ Telegram/CMakeLists.txt                       |   6 +
+ .../SourceFiles/api/api_send_progress.cpp     |   4 +-
+ Telegram/SourceFiles/apiwrap.cpp              |   9 +-
+ Telegram/SourceFiles/argram/argram_chats.cpp  | 221 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_chats.h    |  52 +++++
+ Telegram/SourceFiles/argram/argram_menu.cpp   | 138 +++++++++++
+ Telegram/SourceFiles/argram/argram_menu.h     |  29 +++
+ .../SourceFiles/argram/argram_settings.cpp    | 198 ++++++++++++++++
+ Telegram/SourceFiles/argram/argram_settings.h |  36 +++
+ Telegram/SourceFiles/ayu/ui/ayu_icons.style   |  13 ++
+ Telegram/SourceFiles/boxes/about_box.cpp      |  15 +-
+ Telegram/SourceFiles/data/data_histories.cpp  |  16 ++
+ .../SourceFiles/data/data_replies_list.cpp    |   3 +-
+ .../SourceFiles/dialogs/dialogs_widget.cpp    |  95 +++++++-
+ Telegram/SourceFiles/dialogs/dialogs_widget.h |   1 +
+ .../dialogs/ui/dialogs_message_view.cpp       |  10 +
+ Telegram/SourceFiles/history/history.cpp      |   5 +-
+ Telegram/SourceFiles/mainwidget.cpp           |  12 +-
+ .../window/notifications_manager.cpp          |   6 +-
+ .../SourceFiles/window/window_peer_menu.cpp   |   7 +
+ 20 files changed, 851 insertions(+), 25 deletions(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_chats.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_chats.h
+ create mode 100644 Telegram/SourceFiles/argram/argram_menu.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_menu.h
+ create mode 100644 Telegram/SourceFiles/argram/argram_settings.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_settings.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 30c24d4..80888e2 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -108,6 +108,12 @@ PRIVATE
+ )
+ 
+ set(ayugram_files
++        argram/argram_chats.cpp
++        argram/argram_chats.h
++        argram/argram_menu.cpp
++        argram/argram_menu.h
++        argram/argram_settings.cpp
++        argram/argram_settings.h
+         ayu/ayu_worker.cpp
+         ayu/ayu_worker.h
+         ayu/ayu_url_handlers.cpp
+diff --git a/Telegram/SourceFiles/api/api_send_progress.cpp b/Telegram/SourceFiles/api/api_send_progress.cpp
+index c79ee25..36335c9 100644
+--- a/Telegram/SourceFiles/api/api_send_progress.cpp
++++ b/Telegram/SourceFiles/api/api_send_progress.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "api/api_send_progress.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "main/main_session.h"
+ #include "history/history.h"
+@@ -119,7 +120,8 @@ void SendProgressManager::send(const Key &key, int progress) {
+ 
+ 	// AyuGram sendUploadProgress
+ 	const auto &ghost = AyuSettings::ghost(_session);
+-	if (!ghost.sendUploadProgress())
++	if (!ghost.sendUploadProgress()
++		|| ArGram::BlockTyping(key.history->peer->id))
+ 	{
+ 		DEBUG_LOG(("[AyuGram] Don't send upload progress"));
+ 		return;
+diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
+index 8bf7053..44041f5 100644
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "apiwrap.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "api/api_authorizations.h"
+ #include "api/api_attached_stickers.h"
+@@ -1473,7 +1474,9 @@ void ApiWrap::markContentsRead(
+ 			continue;
+ 		}
+ 
+-		if (!ghost.sendReadMessages() && !passthrough) {
++		if ((!ghost.sendReadMessages()
++				|| ArGram::BlockReads(item->history()->peer))
++			&& !passthrough) {
+ 			continue;
+ 		}
+ 
+@@ -1510,7 +1513,9 @@ void ApiWrap::markContentsRead(not_null<HistoryItem*> item) {
+ 	}
+ 
+ 	const auto &ghost = AyuSettings::ghost(&session());
+-	if (!ghost.sendReadMessages() && !passthrough) {
++	if ((!ghost.sendReadMessages()
++			|| ArGram::BlockReads(item->history()->peer))
++		&& !passthrough) {
+ 		return;
+ 	}
+ 
+diff --git a/Telegram/SourceFiles/argram/argram_chats.cpp b/Telegram/SourceFiles/argram/argram_chats.cpp
+new file mode 100644
+index 0000000..d6f7522
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_chats.cpp
+@@ -0,0 +1,221 @@
++/*
++AR Gram for Windows: ghost per chat, open secretly, chats under a password,
++hidden chats. Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_chats.h"
++
++#include "argram/argram_settings.h"
++#include "base/system_unlock.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "history/history.h"
++#include "lang/lang_keys.h"
++#include "main/main_session.h"
++#include "mainwindow.h"
++#include "ui/layers/generic_box.h"
++#include "ui/widgets/fields/password_input.h"
++#include "ui/ui_utility.h"
++#include "window/window_session_controller.h"
++#include "styles/style_layers.h"
++#include "styles/style_boxes.h"
++
++#include <QtCore/QCryptographicHash>
++
++namespace ArGram {
++namespace {
++
++struct RuntimeState {
++	base::flat_set<uint64> secret;
++	base::flat_set<uint64> unlocked;
++	bool hiddenShown = false;
++};
++
++RuntimeState &Runtime() {
++	static RuntimeState state;
++	return state;
++}
++
++[[nodiscard]] QByteArray HashPin(const QString &pin) {
++	return QCryptographicHash::hash(
++		(u"argram-pin:"_q + pin).toUtf8(),
++		QCryptographicHash::Sha256);
++}
++
++not_null<Ui::PasswordInput*> AddPinField(
++		not_null<Ui::GenericBox*> box,
++		const QString &placeholder) {
++	auto container = object_ptr<Ui::RpWidget>(box);
++	container->resize(container->width(), st::defaultInputField.heightMin);
++	const auto field = Ui::CreateChild<Ui::PasswordInput>(
++		container.data(),
++		st::defaultInputField,
++		rpl::single(placeholder),
++		QString());
++	container->widthValue(
++	) | rpl::on_next([=](int width) {
++		field->resize(width, field->height());
++		field->moveToLeft(0, 0);
++	}, container->lifetime());
++	box->addRow(std::move(container));
++	return field;
++}
++
++void RequestPin(
++		not_null<Window::SessionController*> controller,
++		Fn<void()> success) {
++	const auto setting = PinHash().isEmpty();
++	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(setting
++			? T(u"Придумайте PIN-код AR Gram"_q)
++			: T(u"Введите PIN-код AR Gram"_q)));
++		const auto pin = AddPinField(
++			box,
++			T(u"PIN-код (минимум 4 цифры)"_q));
++		auto repeat = (Ui::PasswordInput*)nullptr;
++		if (setting) {
++			repeat = AddPinField(box, T(u"Повторите PIN-код"_q)).get();
++		}
++		box->setFocusCallback([=] {
++			pin->setFocusFast();
++		});
++		const auto submit = [=] {
++			const auto value = pin->getLastText().trimmed();
++			if (value.size() < 4) {
++				pin->showError();
++				return;
++			}
++			if (setting) {
++				if (repeat->getLastText().trimmed() != value) {
++					repeat->showError();
++					return;
++				}
++				SetPinHash(HashPin(value));
++			} else if (HashPin(value) != PinHash()) {
++				pin->selectAll();
++				pin->showError();
++				return;
++			}
++			box->closeBox();
++			success();
++		};
++		box->addButton(tr::lng_box_ok(), submit);
++		box->addButton(tr::lng_cancel(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
++} // namespace
++
++bool BlockReads(PeerId peer) {
++	return IsChatGhost(peer) || IsOpenedSecretly(peer);
++}
++
++bool BlockReads(not_null<PeerData*> peer) {
++	return BlockReads(peer->id);
++}
++
++bool BlockTyping(PeerId peer) {
++	return BlockReads(peer);
++}
++
++bool IsOpenedSecretly(PeerId peer) {
++	return Runtime().secret.contains(peer.value);
++}
++
++void SetOpenedSecretly(PeerId peer, bool value) {
++	if (value) {
++		Runtime().secret.emplace(peer.value);
++	} else {
++		Runtime().secret.remove(peer.value);
++	}
++}
++
++bool IsLockedNow(PeerId peer) {
++	return IsChatLocked(peer) && !Runtime().unlocked.contains(peer.value);
++}
++
++void MarkUnlocked(PeerId peer) {
++	Runtime().unlocked.emplace(peer.value);
++}
++
++void ChatShown(PeerId peer) {
++	auto &runtime = Runtime();
++	const auto keep = [&](base::flat_set<uint64> &set) {
++		const auto had = set.contains(peer.value);
++		set.clear();
++		if (had) {
++			set.emplace(peer.value);
++		}
++	};
++	keep(runtime.unlocked);
++	keep(runtime.secret);
++}
++
++void RelockAll() {
++	Runtime().unlocked.clear();
++}
++
++void RequestUnlock(
++		not_null<Window::SessionController*> controller,
++		Fn<void()> success) {
++	const auto weak = base::make_weak(controller);
++	const auto lifetime = std::make_shared<rpl::lifetime>();
++	base::SystemUnlockStatus(
++		true
++	) | rpl::filter([](base::SystemUnlockAvailability status) {
++		return status.known;
++	}) | rpl::take(1) | rpl::on_next([=](
++			base::SystemUnlockAvailability status) {
++		const auto strong = weak.get();
++		if (!strong) {
++			return;
++		}
++		if (!status.available) {
++			RequestPin(strong, success);
++			return;
++		}
++		base::SuggestSystemUnlock(
++			strong->widget(),
++			T(u"AR Gram: подтвердите, что это вы"_q),
++			[=](base::SystemUnlockResult result) {
++				crl::on_main([=] {
++					if (result == base::SystemUnlockResult::Success) {
++						success();
++					}
++				});
++			});
++	}, *lifetime);
++	// Keep the subscription alive until it fires once.
++	controller->lifetime().add([lifetime] {});
++}
++
++bool IsHiddenNow(PeerId peer) {
++	return !Runtime().hiddenShown && IsChatHidden(peer);
++}
++
++bool HiddenChatsShown() {
++	return Runtime().hiddenShown;
++}
++
++void SetHiddenChatsShown(not_null<Main::Session*> session, bool shown) {
++	if (Runtime().hiddenShown == shown) {
++		return;
++	}
++	Runtime().hiddenShown = shown;
++	RefreshHiddenChats(session);
++}
++
++void RefreshHiddenChats(not_null<Main::Session*> session) {
++	for (const auto peer : HiddenChats()) {
++		if (const auto history = session->data().historyLoaded(peer)) {
++			history->updateChatListExistence();
++		}
++	}
++}
++
++QString LockedChatPreview() {
++	return T(u"🔒 Чат закрыт"_q);
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_chats.h b/Telegram/SourceFiles/argram/argram_chats.h
+new file mode 100644
+index 0000000..73b9df2
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_chats.h
+@@ -0,0 +1,52 @@
++/*
++AR Gram for Windows: ghost per chat, open secretly, chats under a password,
++hidden chats. Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_peer_id.h"
++
++class PeerData;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++// Reading must not be reported for this chat:
++// ghost is on for it, or it was opened secretly.
++[[nodiscard]] bool BlockReads(not_null<PeerData*> peer);
++[[nodiscard]] bool BlockReads(PeerId peer);
++[[nodiscard]] bool BlockTyping(PeerId peer);
++
++[[nodiscard]] bool IsOpenedSecretly(PeerId peer);
++void SetOpenedSecretly(PeerId peer, bool value);
++
++// Chats under a password.
++[[nodiscard]] bool IsLockedNow(PeerId peer);
++void MarkUnlocked(PeerId peer);
++// Called when a chat is shown: other chats get locked again,
++// "opened secretly" ends for other chats.
++void ChatShown(PeerId peer);
++void RelockAll();
++
++// Windows Hello / PIN of Windows, or an own AR Gram PIN if not available.
++void RequestUnlock(
++	not_null<Window::SessionController*> controller,
++	Fn<void()> success);
++
++// Hidden chats.
++[[nodiscard]] bool IsHiddenNow(PeerId peer);
++[[nodiscard]] bool HiddenChatsShown();
++void SetHiddenChatsShown(not_null<Main::Session*> session, bool shown);
++void RefreshHiddenChats(not_null<Main::Session*> session);
++
++// Text shown instead of the message in the chat list and notifications.
++[[nodiscard]] QString LockedChatPreview();
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_menu.cpp b/Telegram/SourceFiles/argram/argram_menu.cpp
+new file mode 100644
+index 0000000..ec9b64f
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_menu.cpp
+@@ -0,0 +1,138 @@
++/*
++AR Gram for Windows: chat menu items.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_menu.h"
++
++#include "argram/argram_chats.h"
++#include "argram/argram_settings.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "history/history.h"
++#include "main/main_session.h"
++#include "window/window_session_controller.h"
++#include "styles/style_ayu_icons.h"
++#include "styles/style_menu_icons.h"
++
++namespace ArGram {
++namespace {
++
++void AddLockAction(
++		not_null<PeerData*> peer,
++		not_null<Window::SessionController*> controller,
++		const Window::PeerMenuCallback &addAction) {
++	const auto id = peer->id;
++	const auto weak = base::make_weak(controller);
++	const auto refreshPreview = [=] {
++		if (const auto history = peer->owner().historyLoaded(id)) {
++			history->updateChatListEntry();
++		}
++	};
++	if (IsChatLocked(id)) {
++		addAction(T(u"Снять пароль с чата"_q), [=] {
++			const auto strong = weak.get();
++			if (!strong) {
++				return;
++			}
++			RequestUnlock(strong, [=] {
++				SetChatLocked(id, false);
++				refreshPreview();
++				if (const auto strong = weak.get()) {
++					strong->showToast(T(u"Пароль с чата снят"_q));
++				}
++			});
++		}, &st::menuIconLock);
++	} else {
++		addAction(T(u"Закрыть чат паролем"_q), [=] {
++			const auto strong = weak.get();
++			if (!strong) {
++				return;
++			}
++			// Make sure the password works before locking the chat.
++			RequestUnlock(strong, [=] {
++				SetChatLocked(id, true);
++				refreshPreview();
++				if (const auto strong = weak.get()) {
++					strong->showToast(T(u"Чат закрыт паролем. Текст скрыт в списке и уведомлениях."_q));
++				}
++			});
++		}, &st::menuIconLock);
++	}
++}
++
++void AddHideAction(
++		not_null<PeerData*> peer,
++		not_null<Window::SessionController*> controller,
++		const Window::PeerMenuCallback &addAction) {
++	const auto id = peer->id;
++	const auto session = &controller->session();
++	const auto weak = base::make_weak(controller);
++	if (IsChatHidden(id)) {
++		addAction(T(u"Не скрывать чат"_q), [=] {
++			SetChatHidden(id, false);
++			RefreshHiddenChats(session);
++		}, &st::menuIconShowAll);
++	} else {
++		addAction(T(u"Скрыть чат"_q), [=] {
++			SetChatHidden(id, true);
++			if (const auto strong = weak.get()) {
++				if (strong->activeChatCurrent().peer() == peer.get()) {
++					strong->clearSectionStack();
++				}
++				strong->showToast(T(u"Чат скрыт. Показать скрытые: правый клик по призраку над списком чатов."_q));
++			}
++			RefreshHiddenChats(session);
++		}, &st::menuIconStealth);
++	}
++}
++
++} // namespace
++
++void AddChatsListActions(
++		not_null<PeerData*> peer,
++		not_null<Window::SessionController*> controller,
++		const Window::PeerMenuCallback &addAction) {
++	const auto id = peer->id;
++	const auto weak = base::make_weak(controller);
++	if (!peer->isSelf()) {
++		addAction(T(u"Открыть тайно"_q), [=] {
++			if (const auto strong = weak.get()) {
++				SetOpenedSecretly(id, true);
++				strong->showPeerHistory(
++					id,
++					Window::SectionShow::Way::ClearStack);
++				strong->showToast(T(u"Чат открыт тайно: прочтение не отправляется"_q));
++			}
++		}, &st::ayuGhostIcon);
++	}
++	AddHideAction(peer, controller, addAction);
++	AddLockAction(peer, controller, addAction);
++}
++
++void AddHistoryActions(
++		not_null<PeerData*> peer,
++		not_null<Window::SessionController*> controller,
++		const Window::PeerMenuCallback &addAction) {
++	const auto id = peer->id;
++	const auto weak = base::make_weak(controller);
++	if (!peer->isSelf()) {
++		const auto ghost = IsChatGhost(id);
++		addAction(
++			(ghost
++				? T(u"Выключить призрак в этом чате"_q)
++				: T(u"Призрак в этом чате"_q)),
++			[=] {
++				SetChatGhost(id, !ghost);
++				if (const auto strong = weak.get()) {
++					strong->showToast(!ghost
++						? T(u"Призрак в этом чате включён: прочтение не отправляется"_q)
++						: T(u"Призрак в этом чате выключен"_q));
++				}
++			},
++			&st::ayuGhostIcon);
++	}
++	AddHideAction(peer, controller, addAction);
++	AddLockAction(peer, controller, addAction);
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_menu.h b/Telegram/SourceFiles/argram/argram_menu.h
+new file mode 100644
+index 0000000..552c4b8
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_menu.h
+@@ -0,0 +1,29 @@
++/*
++AR Gram for Windows: chat menu items.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "window/window_peer_menu.h"
++
++class PeerData;
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++// Right click on a chat in the chat list.
++void AddChatsListActions(
++	not_null<PeerData*> peer,
++	not_null<Window::SessionController*> controller,
++	const Window::PeerMenuCallback &addAction);
++
++// The ⋮ menu of an opened chat.
++void AddHistoryActions(
++	not_null<PeerData*> peer,
++	not_null<Window::SessionController*> controller,
++	const Window::PeerMenuCallback &addAction);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_settings.cpp b/Telegram/SourceFiles/argram/argram_settings.cpp
+new file mode 100644
+index 0000000..78aaf79
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_settings.cpp
+@@ -0,0 +1,198 @@
++/*
++AR Gram for Windows: persistent AR Gram data (tdata/argram.json).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_settings.h"
++
++#include "settings.h"
++
++#include <QtCore/QFile>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++
++namespace ArGram {
++namespace {
++
++struct State {
++	bool loaded = false;
++	base::flat_set<uint64> ghost;
++	base::flat_set<uint64> locked;
++	base::flat_set<uint64> hidden;
++	QByteArray pinHash;
++	QJsonObject flags;
++	QJsonObject values;
++	rpl::event_stream<> changes;
++};
++
++State &Data() {
++	static State state;
++	return state;
++}
++
++QString Path() {
++	return cWorkingDir() + u"tdata/argram.json"_q;
++}
++
++base::flat_set<uint64> ReadSet(const QJsonObject &object, const char *key) {
++	auto result = base::flat_set<uint64>();
++	for (const auto &value : object.value(QString::fromLatin1(key)).toArray()) {
++		const auto id = value.toString().toULongLong();
++		if (id) {
++			result.emplace(id);
++		}
++	}
++	return result;
++}
++
++QJsonArray WriteSet(const base::flat_set<uint64> &set) {
++	auto result = QJsonArray();
++	for (const auto id : set) {
++		result.append(QString::number(id));
++	}
++	return result;
++}
++
++void Load() {
++	auto &data = Data();
++	if (data.loaded) {
++		return;
++	}
++	data.loaded = true;
++	auto file = QFile(Path());
++	if (!file.open(QIODevice::ReadOnly)) {
++		return;
++	}
++	const auto document = QJsonDocument::fromJson(file.readAll());
++	file.close();
++	const auto object = document.object();
++	data.ghost = ReadSet(object, "ghostChats");
++	data.locked = ReadSet(object, "lockedChats");
++	data.hidden = ReadSet(object, "hiddenChats");
++	data.pinHash = QByteArray::fromHex(
++		object.value(u"pinHash"_q).toString().toLatin1());
++	data.flags = object.value(u"flags"_q).toObject();
++	data.values = object.value(u"values"_q).toObject();
++}
++
++void Save() {
++	auto &data = Data();
++	auto object = QJsonObject();
++	object.insert(u"ghostChats"_q, WriteSet(data.ghost));
++	object.insert(u"lockedChats"_q, WriteSet(data.locked));
++	object.insert(u"hiddenChats"_q, WriteSet(data.hidden));
++	object.insert(
++		u"pinHash"_q,
++		QString::fromLatin1(data.pinHash.toHex()));
++	object.insert(u"flags"_q, data.flags);
++	object.insert(u"values"_q, data.values);
++	auto file = QFile(Path());
++	if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++		file.write(QJsonDocument(object).toJson(QJsonDocument::Indented));
++		file.close();
++	}
++	data.changes.fire({});
++}
++
++bool Has(const base::flat_set<uint64> &set, PeerId peer) {
++	Load();
++	return set.contains(peer.value);
++}
++
++void Set(base::flat_set<uint64> &set, PeerId peer, bool value) {
++	Load();
++	if (value) {
++		set.emplace(peer.value);
++	} else {
++		set.remove(peer.value);
++	}
++	Save();
++}
++
++std::vector<PeerId> List(const base::flat_set<uint64> &set) {
++	Load();
++	auto result = std::vector<PeerId>();
++	result.reserve(set.size());
++	for (const auto id : set) {
++		result.push_back(PeerId(id));
++	}
++	return result;
++}
++
++} // namespace
++
++QString T(const QString &ru) {
++	return ru;
++}
++
++bool IsChatGhost(PeerId peer) {
++	return Has(Data().ghost, peer);
++}
++
++void SetChatGhost(PeerId peer, bool value) {
++	Set(Data().ghost, peer, value);
++}
++
++bool IsChatLocked(PeerId peer) {
++	return Has(Data().locked, peer);
++}
++
++void SetChatLocked(PeerId peer, bool value) {
++	Set(Data().locked, peer, value);
++}
++
++std::vector<PeerId> LockedChats() {
++	return List(Data().locked);
++}
++
++bool IsChatHidden(PeerId peer) {
++	return Has(Data().hidden, peer);
++}
++
++void SetChatHidden(PeerId peer, bool value) {
++	Set(Data().hidden, peer, value);
++}
++
++std::vector<PeerId> HiddenChats() {
++	return List(Data().hidden);
++}
++
++QByteArray PinHash() {
++	Load();
++	return Data().pinHash;
++}
++
++void SetPinHash(const QByteArray &hash) {
++	Load();
++	Data().pinHash = hash;
++	Save();
++}
++
++bool Flag(const QString &key, bool defaultValue) {
++	Load();
++	const auto value = Data().flags.value(key);
++	return value.isBool() ? value.toBool() : defaultValue;
++}
++
++void SetFlag(const QString &key, bool value) {
++	Load();
++	Data().flags.insert(key, value);
++	Save();
++}
++
++QString Value(const QString &key) {
++	Load();
++	return Data().values.value(key).toString();
++}
++
++void SetValue(const QString &key, const QString &value) {
++	Load();
++	Data().values.insert(key, value);
++	Save();
++}
++
++rpl::producer<> Changes() {
++	return Data().changes.events();
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_settings.h b/Telegram/SourceFiles/argram/argram_settings.h
+new file mode 100644
+index 0000000..ce8b002
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_settings.h
+@@ -0,0 +1,36 @@
++/*
++AR Gram for Windows: persistent AR Gram data (tdata/argram.json).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_peer_id.h"
++
++namespace ArGram {
++
++// Texts of AR Gram are written in Russian; T() is the place for translations.
++[[nodiscard]] QString T(const QString &ru);
++
++[[nodiscard]] bool IsChatGhost(PeerId peer);
++void SetChatGhost(PeerId peer, bool value);
++
++[[nodiscard]] bool IsChatLocked(PeerId peer);
++void SetChatLocked(PeerId peer, bool value);
++[[nodiscard]] std::vector<PeerId> LockedChats();
++
++[[nodiscard]] bool IsChatHidden(PeerId peer);
++void SetChatHidden(PeerId peer, bool value);
++[[nodiscard]] std::vector<PeerId> HiddenChats();
++
++[[nodiscard]] QByteArray PinHash();
++void SetPinHash(const QByteArray &hash);
++
++// Generic flags and values for AR Gram features.
++[[nodiscard]] bool Flag(const QString &key, bool defaultValue);
++void SetFlag(const QString &key, bool value);
++[[nodiscard]] QString Value(const QString &key);
++void SetValue(const QString &key, const QString &value);
++
++[[nodiscard]] rpl::producer<> Changes();
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/ayu/ui/ayu_icons.style b/Telegram/SourceFiles/ayu/ui/ayu_icons.style
+index 7d52c85..a011231 100644
+--- a/Telegram/SourceFiles/ayu/ui/ayu_icons.style
++++ b/Telegram/SourceFiles/ayu/ui/ayu_icons.style
+@@ -80,3 +80,16 @@ ayuHistoryFileOutPlugin: icon {{ "ayu/history_file_plugin", historyFileOutIconFg
+ ayuHistoryFileOutPluginSelected: icon {{ "ayu/history_file_plugin", historyFileOutIconFgSelected }};
+ 
+ menuIconClearAttention: icon {{ "menu/clear", menuIconAttentionColor }};
++
++// AR Gram: ghost mode button in the chat list header.
++arDialogsGhost: IconButton {
++	width: 36px;
++	height: 38px;
++
++	icon: icon {{ "ayu/ghost", dialogsMenuIconFg }};
++	iconOver: icon {{ "ayu/ghost", dialogsMenuIconFgOver }};
++	iconPosition: point(-1px, -1px);
++
++	ripple: emptyRippleAnimation;
++}
++arDialogsGhostOn: icon {{ "ayu/ghost", windowActiveTextFg }};
+diff --git a/Telegram/SourceFiles/boxes/about_box.cpp b/Telegram/SourceFiles/boxes/about_box.cpp
+index 31c3139..4459e20 100644
+--- a/Telegram/SourceFiles/boxes/about_box.cpp
++++ b/Telegram/SourceFiles/boxes/about_box.cpp
+@@ -56,7 +56,7 @@ rpl::producer<TextWithEntities> Text() {
+ } // namespace
+ 
+ void AboutBox(not_null<Ui::GenericBox*> box, Window::SessionController* controller) {
+-	box->setTitle(rpl::single(u"AyuGram Desktop"_q));
++	box->setTitle(rpl::single(u"AR Gram"_q));
+ 
+ 	auto layout = box->verticalLayout();
+ 
+@@ -87,18 +87,13 @@ void AboutBox(not_null<Ui::GenericBox*> box, Window::SessionController* controll
+ 		Ui::AddSkip(layout, st::aboutSkip);
+ 	};
+ 
++	addText(rpl::single(TextWithEntities{
++		u"AR Gram \u2014 \u043b\u0438\u0447\u043d\u044b\u0439 Telegram-\u043a\u043b\u0438\u0435\u043d\u0442. "
++		u"\u041e\u0441\u043d\u043e\u0432\u0430\u043d\u043e \u043d\u0430 AyuGram Desktop (Radolyn Labs) "
++		u"\u0438 Telegram Desktop, GPL-3.0."_q }));
+ 	addText(Text());
+ 
+ 	box->addButton(tr::lng_close(), [=] { box->closeBox(); });
+-	box->addLeftButton(
+-		rpl::single(QString("@AyuGramReleases")),
+-		[box, controller]
+-		{
+-			box->closeBox();
+-			controller->showPeerByLink(Window::PeerByLinkInfo{
+-				.usernameOrId = QString("ayugramreleases"),
+-			});
+-		});
+ 
+ 	box->setWidth(st::aboutWidth);
+ }
+diff --git a/Telegram/SourceFiles/data/data_histories.cpp b/Telegram/SourceFiles/data/data_histories.cpp
+index c254e17..6626b31 100644
+--- a/Telegram/SourceFiles/data/data_histories.cpp
++++ b/Telegram/SourceFiles/data/data_histories.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "data/data_histories.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "api/api_text_entities.h"
+ #include "data/business/data_shortcut_messages.h"
+@@ -715,6 +716,21 @@ void Histories::sendReadRequests() {
+ 		return;
+ 	}
+ 
++	{
++		// AR Gram: ghost for one chat / chat opened secretly.
++		auto blocked = std::vector<not_null<History*>>();
++		for (auto &[history, state] : _states) {
++			if (state.willReadTill && ArGram::BlockReads(history->peer)) {
++				state.willReadTill = 0;
++				state.willReadWhen = 0;
++				blocked.push_back(history);
++			}
++		}
++		for (const auto history : blocked) {
++			checkEmptyState(history);
++		}
++	}
++
+ 	if (_states.empty()) {
+ 		return;
+ 	}
+diff --git a/Telegram/SourceFiles/data/data_replies_list.cpp b/Telegram/SourceFiles/data/data_replies_list.cpp
+index edfa5c4..2762435 100644
+--- a/Telegram/SourceFiles/data/data_replies_list.cpp
++++ b/Telegram/SourceFiles/data/data_replies_list.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "data/data_replies_list.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "history/history.h"
+ #include "history/history_item.h"
+@@ -1010,7 +1011,7 @@ void RepliesList::sendReadTillRequest() {
+ 	api->request(base::take(_readRequestId)).cancel();
+ 
+ 	const auto &ghost = AyuSettings::ghost(&_history->session());
+-	if (!ghost.sendReadMessages()) {
++	if (!ghost.sendReadMessages() || ArGram::BlockReads(_history->peer)) {
+ 		return;
+ 	}
+ 
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+index 2e76757..a19e09f 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -110,6 +110,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
++#include "styles/style_ayu_icons.h"
++#include "argram/argram_chats.h"
++#include "argram/argram_settings.h"
+ #include "ayu/utils/telegram_helpers.h"
+ #include "base/platform/base_platform_haptic.h"
+ 
+@@ -482,6 +485,9 @@ Widget::Widget(
+ , _lockUnlock(
+ 	_searchControls,
+ 	object_ptr<Ui::IconButton>(this, st::dialogsLock))
++, _arGhost(
++	_searchControls,
++	object_ptr<Ui::IconButton>(this, st::arDialogsGhost))
+ , _scroll(this)
+ , _scrollToTop(_scroll, st::dialogsToUp)
+ , _stories((_layout != Layout::Child)
+@@ -527,6 +533,7 @@ Widget::Widget(
+ 	}, _innerList->lifetime());
+ 	_scrollToTop->raise();
+ 	_lockUnlock->toggle(false, anim::type::instant);
++	_arGhost->toggle(false, anim::type::instant);
+ 
+ 	_inner->updated(
+ 	) | rpl::on_next([=] {
+@@ -750,6 +757,61 @@ Widget::Widget(
+ 		lockUnlock->setIconOverride(nullptr);
+ 	});
+ 
++	// AR Gram: ghost mode button in the chat list header, like in the app.
++	{
++		const auto ghostButton = _arGhost->entity();
++		ghostButton->setAccessibleName(tr::ayu_GhostModeToggle(tr::now));
++		const auto session = &controller->session();
++		AyuSettings::getInstance().useGlobalGhostModeValue(
++		) | rpl::map([=](bool) {
++			return AyuSettings::ghost(session).ghostModeActiveValue();
++		}) | rpl::flatten_latest(
++		) | rpl::on_next([=](bool active) {
++			ghostButton->setIconOverride(
++				active ? &st::arDialogsGhostOn : nullptr,
++				active ? &st::arDialogsGhostOn : nullptr);
++		}, ghostButton->lifetime());
++		// Left click: ghost mode on/off.
++		// Right click: show / hide the hidden chats (after Windows Hello).
++		ghostButton->setAcceptBoth(true);
++		ghostButton->clicks(
++		) | rpl::on_next([=](Qt::MouseButton button) {
++			if (button == Qt::RightButton) {
++				if (ArGram::HiddenChatsShown()) {
++					ArGram::SetHiddenChatsShown(session, false);
++					controller->showToast(
++						ArGram::T(u"Скрытые чаты снова скрыты"_q));
++				} else if (ArGram::HiddenChats().empty()) {
++					controller->showToast(ArGram::T(
++						u"Скрытых чатов нет. Скрыть чат: правый клик по чату → «Скрыть чат»."_q));
++				} else {
++					ArGram::RequestUnlock(controller, [=] {
++						ArGram::SetHiddenChatsShown(session, true);
++						controller->showToast(ArGram::T(
++							u"Скрытые чаты показаны до сворачивания AR Gram"_q));
++					});
++				}
++				return;
++			}
++			auto &ghost = AyuSettings::ghost(session);
++			ghost.setGhostModeEnabled(!ghost.isGhostModeActive());
++		}, ghostButton->lifetime());
++
++		// When AR Gram goes to background: hide the hidden chats again
++		// and lock the chats under a password.
++		Core::App().appDeactivatedValue(
++		) | rpl::filter(
++			rpl::mappers::_1
++		) | rpl::on_next([=] {
++			ArGram::RelockAll();
++			ArGram::SetHiddenChatsShown(session, false);
++			const auto active = controller->activeChatCurrent().peer();
++			if (active && ArGram::IsChatLocked(active->id)) {
++				controller->clearSectionStack();
++			}
++		}, ghostButton->lifetime());
++	}
++
+ 	setupMainMenuToggle();
+ 	setupShortcuts();
+ 	if (_stories) {
+@@ -2053,7 +2115,9 @@ void Widget::updateControlsVisibility(bool fast) {
+ }
+ 
+ void Widget::updateLockUnlockPosition() {
+-	if (_lockUnlock->isHidden()) {
++	const auto lockShown = !_lockUnlock->isHidden();
++	const auto ghostShown = !_arGhost->isHidden();
++	if (!lockShown && !ghostShown) {
+ 		return;
+ 	}
+ 	const auto stories = (_stories && !_stories->isHidden())
+@@ -2063,9 +2127,18 @@ void Widget::updateLockUnlockPosition() {
+ 	const auto right = stories.geometry.isEmpty()
+ 		? simple
+ 		: anim::interpolate(stories.geometry.x(), simple, stories.expanded);
+-	_lockUnlock->move(
+-		right - _lockUnlock->width(),
+-		st::dialogsFilterPadding.y());
++	auto buttonRight = right;
++	if (lockShown) {
++		_lockUnlock->move(
++			buttonRight - _lockUnlock->width(),
++			st::dialogsFilterPadding.y());
++		buttonRight -= _lockUnlock->width();
++	}
++	if (ghostShown) {
++		_arGhost->move(
++			buttonRight - _arGhost->width(),
++			st::dialogsFilterPadding.y());
++	}
+ }
+ 
+ void Widget::updateHasFocus(not_null<QWidget*> focused) {
+@@ -4565,26 +4638,32 @@ void Widget::updateLockUnlockVisibility(anim::type animated) {
+ 	const auto widthAnimation = !_widthAnimationCache.isNull();
+ 	const auto suggestionsAnimation = widthAnimation
+ 		&& (!_suggestions || !_hidingSuggestions.empty());
+-	const auto hiddenInstant = _showAnimation
++	const auto ghostHiddenInstant = _showAnimation
+ 		|| _openedForum
+ 		|| (widthAnimation && !suggestionsAnimation)
+ 		|| _childList
+-		|| !session().domain().local().hasLocalPasscode()
+ 		|| (_stories
+ 			&& !_stories->empty()
+ 			&& _scroll->position().overscroll < -st::dialogsFilterSkip);
++	const auto hiddenInstant = ghostHiddenInstant
++		|| !session().domain().local().hasLocalPasscode();
+ 	const auto hiddenAnimated = _searchHasFocus
+ 		|| _searchSuggestionsLocked
+ 		|| !_searchState.query.isEmpty()
+ 		|| _searchState.inChat
+ 		|| suggestionsAnimation;
+ 	const auto hidden = hiddenInstant || hiddenAnimated;
+-	const auto changed = (_lockUnlock->toggled() == hidden);
++	const auto ghostHidden = ghostHiddenInstant || hiddenAnimated;
++	const auto changed = (_lockUnlock->toggled() == hidden)
++		|| (_arGhost->toggled() == ghostHidden);
+ 	_lockUnlock->toggle(
+ 		!hidden,
+ 		hiddenInstant ? anim::type::instant : animated);
++	_arGhost->toggle(
++		!ghostHidden,
++		ghostHiddenInstant ? anim::type::instant : animated);
+ 	if (changed) {
+-		if (!hidden) {
++		if (!hidden || !ghostHidden) {
+ 			updateLockUnlockPosition();
+ 		}
+ 		updateControlsGeometry();
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.h b/Telegram/SourceFiles/dialogs/dialogs_widget.h
+index 049789d..9d87ab3 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.h
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.h
+@@ -344,6 +344,7 @@ private:
+ 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _jumpToDate;
+ 	object_ptr<Ui::CrossButton> _cancelSearch;
+ 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _lockUnlock;
++	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _arGhost; // AR Gram
+ 
+ 	std::unique_ptr<Ui::MoreChatsBar> _moreChatsBar;
+ 
+diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_message_view.cpp b/Telegram/SourceFiles/dialogs/ui/dialogs_message_view.cpp
+index 1186dea..dd6be2c 100644
+--- a/Telegram/SourceFiles/dialogs/ui/dialogs_message_view.cpp
++++ b/Telegram/SourceFiles/dialogs/ui/dialogs_message_view.cpp
+@@ -6,6 +6,8 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "dialogs/ui/dialogs_message_view.h"
++#include "argram/argram_chats.h" // AR Gram
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "history/history.h"
+ #include "history/history_item.h"
+@@ -184,6 +186,14 @@ void MessageView::prepare(
+ 	options.ignoreTopic = true;
+ 	options.spoilerLoginCode = true;
+ 	auto preview = item->toPreview(options);
++	if (ArGram::IsChatLocked(item->history()->peer->id)) {
++		// AR Gram: chat under a password, no text in the chat list.
++		preview.text = TextWithEntities{ ArGram::LockedChatPreview() };
++		preview.images.clear();
++		preview.arrowInTextPosition = -1;
++		preview.imagesInTextPosition = 0;
++		preview.icon = ItemPreview::Icon::None;
++	}
+ 	_leftIcon = (preview.icon == ItemPreview::Icon::ForwardedMessage)
+ 		? &st::dialogsMiniForward
+ 		: (preview.icon == ItemPreview::Icon::ReplyToStory)
+diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
+index 257bf79..6faa2c8 100644
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/history.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "history/view/history_view_element.h"
+ #include "history/view/history_view_item_preview.h"
+@@ -3410,7 +3411,9 @@ bool History::trackUnreadMessages() const {
+ }
+ 
+ bool History::shouldBeInChatList() const {
+-	if (peer->migrateTo() || !folderKnown()) {
++	if (ArGram::IsHiddenNow(peer->id)) {
++		return false; // AR Gram: hidden chat.
++	} else if (peer->migrateTo() || !folderKnown()) {
+ 		return false;
+ 	} else if (const auto community = peer->asChannel()
+ 		; community && community->isCommunity()) {
+diff --git a/Telegram/SourceFiles/mainwidget.cpp b/Telegram/SourceFiles/mainwidget.cpp
+index 96cf0ba..a149257 100644
+--- a/Telegram/SourceFiles/mainwidget.cpp
++++ b/Telegram/SourceFiles/mainwidget.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "mainwidget.h"
++#include "argram/argram_chats.h" // AR Gram
+ 
+ #include "api/api_updates.h"
+ #include "api/api_views.h"
+@@ -1445,7 +1446,16 @@ void MainWidget::showHistory(
+ 			_controller->window().activate();
+ 		}
+ 		return;
+-	} else if (auto peer = session().data().peerLoaded(peerId)) {
++	} else if (peerId && ArGram::IsLockedNow(peerId)) {
++		// AR Gram: chat under a password.
++		ArGram::RequestUnlock(_controller, crl::guard(this, [=] {
++			ArGram::MarkUnlocked(peerId);
++			showHistory(peerId, params, showAtMsgId);
++		}));
++		return;
++	}
++	ArGram::ChatShown(peerId);
++	if (auto peer = session().data().peerLoaded(peerId)) {
+ 		if (peer->migrateTo()) {
+ 			peer = peer->migrateTo();
+ 			peerId = peer->id;
+diff --git a/Telegram/SourceFiles/window/notifications_manager.cpp b/Telegram/SourceFiles/window/notifications_manager.cpp
+index f4434c8..1b30aac 100644
+--- a/Telegram/SourceFiles/window/notifications_manager.cpp
++++ b/Telegram/SourceFiles/window/notifications_manager.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/notifications_manager.h"
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "base/options.h"
+ #include "base/platform/base_platform_info.h"
+@@ -1110,7 +1111,10 @@ Manager::DisplayOptions Manager::getNotificationOptions(
+ 	result.hideNameAndPhoto = hideEverything
+ 		|| (view > Core::Settings::NotifyView::ShowName);
+ 	result.hideMessageText = hideEverything
+-		|| (view > Core::Settings::NotifyView::ShowPreview);
++		|| (view > Core::Settings::NotifyView::ShowPreview)
++		|| (peer
++			&& (ArGram::IsChatLocked(peer->id)
++				|| ArGram::IsChatHidden(peer->id))); // AR Gram
+ 	result.hideMarkAsRead = result.hideMessageText
+ 		|| (type != Data::ItemNotificationType::Message)
+ 		|| !item
+diff --git a/Telegram/SourceFiles/window/window_peer_menu.cpp b/Telegram/SourceFiles/window/window_peer_menu.cpp
+index 32b4fa1..db1073f 100644
+--- a/Telegram/SourceFiles/window/window_peer_menu.cpp
++++ b/Telegram/SourceFiles/window/window_peer_menu.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/window_peer_menu.h"
++#include "argram/argram_menu.h" // AR Gram
+ 
+ #include "base/call_delayed.h"
+ #include "menu/menu_check_item.h"
+@@ -1920,6 +1921,9 @@ void Filler::fillContextMenuActions() {
+ 		}
+ 	}
+ 	addBanFromChannel();
++	if (_peer && !_topic) {
++		ArGram::AddChatsListActions(_peer, _controller, _addAction);
++	}
+ 	addClearHistory();
+ 	AyuUi::AddDeleteOwnMessagesAction(_peer, _topic, _controller, _addAction);
+ 	addDeleteChat();
+@@ -1929,6 +1933,9 @@ void Filler::fillContextMenuActions() {
+ 
+ void Filler::fillHistoryActions() {
+ 	addToggleMuteSubmenu(true);
++	if (_peer) {
++		ArGram::AddHistoryActions(_peer, _controller, _addAction);
++	}
+ 	AyuUi::AddAyuGramActions(_peer, _thread, _controller, _addAction);
+ 	addCreateTopic();
+ 	addInfo();
+-- 
+2.43.0
+

@@ -1,0 +1,191 @@
+From 96cac9afd448999b75d8a182e8a0378d03af5337 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:57:40 +0000
+Subject: [PATCH 17/19] AR Gram: copy of AR Gram settings to a file and back
+
+---
+ .../SourceFiles/argram/argram_settings.cpp    | 31 ++++++++++
+ Telegram/SourceFiles/argram/argram_settings.h |  4 ++
+ Telegram/SourceFiles/argram/argram_uz.cpp     |  6 ++
+ .../ayu/ui/settings/settings_ayu.cpp          | 56 +++++++++++++++++++
+ 4 files changed, 97 insertions(+)
+
+diff --git a/Telegram/SourceFiles/argram/argram_settings.cpp b/Telegram/SourceFiles/argram/argram_settings.cpp
+index 072a2b5..94866bf 100644
+--- a/Telegram/SourceFiles/argram/argram_settings.cpp
++++ b/Telegram/SourceFiles/argram/argram_settings.cpp
+@@ -124,6 +124,37 @@ std::vector<PeerId> List(const base::flat_set<uint64> &set) {
+ 
+ } // namespace
+ 
++QByteArray ExportBackup() {
++	Load();
++	Save();
++	auto file = QFile(Path());
++	if (!file.open(QIODevice::ReadOnly)) {
++		return QByteArray();
++	}
++	return file.readAll();
++}
++
++bool ImportBackup(const QByteArray &json) {
++	auto error = QJsonParseError();
++	const auto document = QJsonDocument::fromJson(json, &error);
++	if (error.error != QJsonParseError::NoError
++		|| !document.isObject()
++		|| !document.object().contains(u"flags"_q)) {
++		return false;
++	}
++	auto file = QFile(Path());
++	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++		return false;
++	}
++	file.write(json);
++	file.close();
++	auto &data = Data();
++	data.loaded = false;
++	Load();
++	data.changes.fire({});
++	return true;
++}
++
+ QString T(const QString &ru) {
+ 	// Uzbek texts when the app language is Uzbek.
+ 	if (!Lang::GetInstance().id().startsWith(u"uz"_q)) {
+diff --git a/Telegram/SourceFiles/argram/argram_settings.h b/Telegram/SourceFiles/argram/argram_settings.h
+index 5b73c61..2b9685b 100644
+--- a/Telegram/SourceFiles/argram/argram_settings.h
++++ b/Telegram/SourceFiles/argram/argram_settings.h
+@@ -33,6 +33,10 @@ void SetValue(const QString &key, const QString &value);
+ 
+ [[nodiscard]] rpl::producer<> Changes();
+ 
++// Copy of all AR Gram settings (JSON) and restoring it.
++[[nodiscard]] QByteArray ExportBackup();
++bool ImportBackup(const QByteArray &json);
++
+ // «Без Premium и звёзд»: behave like in regions without Premium
+ // (Premium accounts keep everything). On by default.
+ [[nodiscard]] bool HidePremium();
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+index 7c44ee0..2a7ee0a 100644
+--- a/Telegram/SourceFiles/argram/argram_uz.cpp
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -14,6 +14,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"В закладки"_q, u"Xatchoʻplarga"_q },
+ 		{ u"Введите PIN-код AR Gram"_q, u"AR Gram PIN-kodini kiriting"_q },
+ 		{ u"Видно только вам, вместо «%1» в группах."_q, u"Faqat sizga koʻrinadi, guruhlarda «%1» oʻrniga."_q },
++		{ u"Восстановить из файла…"_q, u"Fayldan tiklash…"_q },
+ 		{ u"Время намаза"_q, u"Namoz vaqti"_q },
+ 		{ u"Вы ещё не переписывались"_q, u"Hali yozishmagansiz"_q },
+ 		{ u"Выбран из %1 участников"_q, u"%1 ta ishtirokchi orasidan tanlandi"_q },
+@@ -32,6 +33,8 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Имя"_q, u"Ism"_q },
+ 		{ u"Каждый день"_q, u"Har kuni"_q },
+ 		{ u"Копировать"_q, u"Nusxalash"_q },
++		{ u"Копия настроек"_q, u"Sozlamalar nusxasi"_q },
++		{ u"Копия настроек сохранена"_q, u"Sozlamalar nusxasi saqlandi"_q },
+ 		{ u"Мой счётчик"_q, u"Mening hisoblagichim"_q },
+ 		{ u"На узбекский"_q, u"Oʻzbekchaga"_q },
+ 		{ u"Написать по номеру"_q, u"Raqam orqali yozish"_q },
+@@ -39,6 +42,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Напомнить"_q, u"Eslatish"_q },
+ 		{ u"Напомню в «Избранном» "_q, u"«Saqlanganlar»da eslataman: "_q },
+ 		{ u"Например: зарплата"_q, u"Masalan: maosh"_q },
++		{ u"Настройки восстановлены. Перезапустите AR Gram."_q, u"Sozlamalar tiklandi. AR Gram ni qayta ishga tushiring."_q },
+ 		{ u"Не выделять его сообщения"_q, u"Uning xabarlarini ajratmaslik"_q },
+ 		{ u"Не скрывать чат"_q, u"Chatni yashirmaslik"_q },
+ 		{ u"Не удалось получить список участников"_q, u"Ishtirokchilar roʻyxatini olib boʻlmadi"_q },
+@@ -81,6 +85,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Снег над списком чатов"_q, u"Chatlar roʻyxati ustida qor"_q },
+ 		{ u"Снять пароль с чата"_q, u"Chatdan parolni olib tashlash"_q },
+ 		{ u"Собираю список участников…"_q, u"Ishtirokchilar roʻyxati yigʻilmoqda…"_q },
++		{ u"Сохранить копию в файл…"_q, u"Nusxani faylga saqlash…"_q },
+ 		{ u"Строка в заголовке окна"_q, u"Oyna sarlavhasidagi qator"_q },
+ 		{ u"Суммы в долларах, евро и рублях — в сумах (правый клик по сообщению)"_q, u"Dollar, yevro va rubldagi summalar — soʻmda (xabarni oʻng tugma bilan bosing)"_q },
+ 		{ u"Текст скопирован"_q, u"Matn nusxalandi"_q },
+@@ -96,6 +101,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Через 3 часа"_q, u"3 soatdan keyin"_q },
+ 		{ u"Через неделю"_q, u"Bir haftadan keyin"_q },
+ 		{ u"Экранное время сегодня"_q, u"Bugungi ekran vaqti"_q },
++		{ u"Это не копия настроек AR Gram"_q, u"Bu AR Gram sozlamalari nusxasi emas"_q },
+ 		{ u"до %1"_q, u"%1 gacha"_q },
+ 		{ u"за неделю"_q, u"hafta davomida"_q },
+ 		{ u"нет"_q, u"yoʻq"_q },
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+index 50a8449..fd368e9 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+@@ -9,6 +9,8 @@
+ #include "argram/argram_daily.h"
+ #include "argram/argram_info.h"
+ #include "argram/argram_settings.h"
++#include "core/file_utilities.h"
++#include "mainwindow.h"
+ #include "ui/layers/generic_box.h"
+ #include "lang_auto.h"
+ #include "ayu/ayu_settings.h"
+@@ -776,6 +778,60 @@ void BuildArGram(SectionBuilder &builder, AyuSectionBuilder &ayu) {
+ 			}
+ 		},
+ 	});
++
++	ayu.addSectionDivider();
++	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Копия настроек"_q)));
++	builder.addButton({
++		.id = u"argram/backupSave"_q,
++		.title = rpl::single(ArGram::T(u"Сохранить копию в файл…"_q)),
++		.st = &st::settingsButtonNoIcon,
++		.onClick = [=] {
++			if (!controller) {
++				return;
++			}
++			const auto data = ArGram::ExportBackup();
++			FileDialog::GetWritePath(
++				controller->widget().get(),
++				ArGram::T(u"Копия настроек"_q),
++				u"JSON (*.json)"_q,
++				u"AR Gram settings.json"_q,
++				[=](QString &&path) {
++					auto file = QFile(path);
++					if (file.open(QIODevice::WriteOnly)) {
++						file.write(data);
++						file.close();
++						controller->showToast(
++							ArGram::T(u"Копия настроек сохранена"_q));
++					}
++				});
++		},
++	});
++	builder.addButton({
++		.id = u"argram/backupRestore"_q,
++		.title = rpl::single(ArGram::T(u"Восстановить из файла…"_q)),
++		.st = &st::settingsButtonNoIcon,
++		.onClick = [=] {
++			if (!controller) {
++				return;
++			}
++			FileDialog::GetOpenPath(
++				controller->widget().get(),
++				ArGram::T(u"Копия настроек"_q),
++				u"JSON (*.json)"_q,
++				[=](FileDialog::OpenResult &&result) {
++					auto data = result.remoteContent;
++					if (data.isEmpty() && !result.paths.isEmpty()) {
++						auto file = QFile(result.paths.front());
++						if (file.open(QIODevice::ReadOnly)) {
++							data = file.readAll();
++						}
++					}
++					controller->showToast(ArGram::ImportBackup(data)
++						? ArGram::T(u"Настройки восстановлены. Перезапустите AR Gram."_q)
++						: ArGram::T(u"Это не копия настроек AR Gram"_q));
++				});
++		},
++	});
+ }
+ 
+ const auto kMeta = BuildHelper({
+-- 
+2.43.0
+

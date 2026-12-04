@@ -1,0 +1,730 @@
+From c2018e00a783f279d44afa36c2c3cc3049e67324 Mon Sep 17 00:00:00 2001
+From: AR Gram <argram@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:37:52 +0000
+Subject: [PATCH 06/19] AR Gram: remind, bookmarks, Latin/Cyrillic, translate
+ to Uzbek in the message menu
+
+---
+ Telegram/CMakeLists.txt                       |   4 +
+ .../SourceFiles/argram/argram_messages.cpp    | 298 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_messages.h |  30 ++
+ .../SourceFiles/argram/argram_translit.cpp    | 227 +++++++++++++
+ Telegram/SourceFiles/argram/argram_translit.h |  17 +
+ Telegram/SourceFiles/boxes/translate_box.cpp  |   4 +
+ .../history/history_inner_widget.cpp          |   2 +
+ .../view/history_view_context_menu.cpp        |   2 +
+ .../SourceFiles/window/window_main_menu.cpp   |   7 +
+ 9 files changed, 591 insertions(+)
+ create mode 100644 Telegram/SourceFiles/argram/argram_messages.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_messages.h
+ create mode 100644 Telegram/SourceFiles/argram/argram_translit.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_translit.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 51a253b..bb8c8c5 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -112,6 +112,8 @@ set(ayugram_files
+         argram/argram_chats.h
+         argram/argram_menu.cpp
+         argram/argram_menu.h
++        argram/argram_messages.cpp
++        argram/argram_messages.h
+         argram/argram_names.cpp
+         argram/argram_names.h
+         argram/argram_phone.cpp
+@@ -120,6 +122,8 @@ set(ayugram_files
+         argram/argram_scam.h
+         argram/argram_settings.cpp
+         argram/argram_settings.h
++        argram/argram_translit.cpp
++        argram/argram_translit.h
+         ayu/ayu_worker.cpp
+         ayu/ayu_worker.h
+         ayu/ayu_url_handlers.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_messages.cpp b/Telegram/SourceFiles/argram/argram_messages.cpp
+new file mode 100644
+index 0000000..71c5060
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_messages.cpp
+@@ -0,0 +1,298 @@
++/*
++AR Gram for Windows: message menu items — remind, bookmarks,
++Latin <-> Cyrillic, translate to Uzbek.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_messages.h"
++
++#include "api/api_common.h"
++#include "apiwrap.h"
++#include "argram/argram_settings.h"
++#include "argram/argram_translit.h"
++#include "base/unixtime.h"
++#include "boxes/translate_box.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "data/data_user.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "lang/lang_keys.h"
++#include "main/main_session.h"
++#include "ui/layers/generic_box.h"
++#include "ui/text/text_utilities.h"
++#include "ui/widgets/buttons.h"
++#include "ui/widgets/labels.h"
++#include "ui/widgets/popup_menu.h"
++#include "ui/widgets/menu/menu_add_action_callback.h"
++#include "ui/widgets/menu/menu_add_action_callback_factory.h"
++#include "window/window_session_controller.h"
++#include "styles/style_boxes.h"
++#include "styles/style_layers.h"
++#include "styles/style_menu_icons.h"
++#include "styles/style_settings.h"
++
++#include <QtCore/QDateTime>
++#include <QtGui/QClipboard>
++#include <QtGui/QGuiApplication>
++
++namespace ArGram {
++namespace {
++
++constexpr auto kMaxBookmarks = 200;
++constexpr auto kSnippetLength = 80;
++
++std::optional<LanguageId> ForcedTranslateTo;
++
++[[nodiscard]] QString ItemText(not_null<HistoryItem*> item) {
++	return item->originalText().text;
++}
++
++[[nodiscard]] QString BookmarkKey(not_null<HistoryItem*> item) {
++	return QString::number(item->history()->peer->id.value)
++		+ '\t'
++		+ QString::number(item->id.bare);
++}
++
++[[nodiscard]] QStringList Bookmarks() {
++	return Value(u"bookmarks"_q).split('\n', Qt::SkipEmptyParts);
++}
++
++void SaveBookmarks(const QStringList &list) {
++	SetValue(u"bookmarks"_q, list.join('\n'));
++}
++
++[[nodiscard]] int FindBookmark(const QStringList &list, const QString &key) {
++	for (auto i = 0; i != list.size(); ++i) {
++		if (list[i].startsWith(key + '\t')) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++[[nodiscard]] QString Snippet(not_null<HistoryItem*> item) {
++	auto text = item->notificationText().text.simplified();
++	text.replace('\t', ' ');
++	if (text.size() > kSnippetLength) {
++		text = text.mid(0, kSnippetLength) + QString::fromUtf8("…");
++	}
++	return text;
++}
++
++void Remind(not_null<HistoryItem*> item, TimeId when) {
++	const auto session = &item->history()->session();
++	const auto self = session->data().history(session->user());
++	auto options = Api::SendOptions();
++	options.scheduled = when;
++	auto action = Api::SendAction(self, options);
++	action.clearDraft = false;
++	if (item->allowsForward()) {
++		session->api().forwardMessages(
++			Data::ResolvedForwardDraft{
++				.items = { item },
++				.options = Data::ForwardOptions::PreserveInfo,
++			},
++			action);
++	} else {
++		auto message = Api::MessageToSend(action);
++		message.textWithTags = TextWithTags{
++			T(u"Напоминание: "_q) + ItemText(item),
++		};
++		session->api().sendMessage(std::move(message));
++	}
++	if (const auto window = session->tryResolveWindow()) {
++		window->showToast(T(u"Напомню в «Избранном» "_q)
++			+ QDateTime::fromSecsSinceEpoch(when).toString(
++				u"dd.MM HH:mm"_q));
++	}
++}
++
++[[nodiscard]] TimeId TomorrowAt(int hour) {
++	auto date = QDateTime::currentDateTime().addDays(1);
++	date.setTime(QTime(hour, 0));
++	return TimeId(date.toSecsSinceEpoch());
++}
++
++void ShowConvertedBox(not_null<HistoryItem*> item) {
++	const auto text = ItemText(item);
++	const auto converted = ConvertScript(text);
++	const auto window = item->history()->session().tryResolveWindow();
++	if (!window) {
++		return;
++	}
++	window->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(ConvertScriptTitle(text)));
++		box->setWidth(st::boxWideWidth);
++		const auto label = box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			converted,
++			st::boxLabel));
++		label->setSelectable(true);
++		box->addButton(rpl::single(T(u"Копировать"_q)), [=] {
++			QGuiApplication::clipboard()->setText(converted);
++			box->closeBox();
++			window->showToast(T(u"Текст скопирован"_q));
++		});
++		box->addButton(tr::lng_close(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
++} // namespace
++
++void ForceNextTranslateTo(LanguageId language) {
++	ForcedTranslateTo = language;
++}
++
++std::optional<LanguageId> TakeForcedTranslateTo() {
++	return std::exchange(ForcedTranslateTo, std::nullopt);
++}
++
++void AddMessageActions(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
++	if (!item || item->isService() || !item->isRegular()) {
++		return;
++	}
++	const auto text = ItemText(item);
++	const auto session = &item->history()->session();
++	const auto itemId = item->fullId();
++	const auto findItem = [=]() -> HistoryItem* {
++		return session->data().message(itemId);
++	};
++
++	// Remind.
++	const auto addAction = Ui::Menu::CreateAddActionCallback(menu);
++	addAction(Ui::Menu::MenuCallback::Args{
++		.text = T(u"Напомнить"_q),
++		.handler = nullptr,
++		.icon = &st::menuIconSchedule,
++		.fillSubmenu = [=](not_null<Ui::PopupMenu*> submenu) {
++			const auto add = [&](const QString &label, Fn<TimeId()> when) {
++				submenu->addAction(label, [=] {
++					if (const auto item = findItem()) {
++						Remind(item, when());
++					}
++				});
++			};
++			add(T(u"Через 1 час"_q), [] {
++				return base::unixtime::now() + 3600;
++			});
++			add(T(u"Через 3 часа"_q), [] {
++				return base::unixtime::now() + 3 * 3600;
++			});
++			add(T(u"Завтра в 9:00"_q), [] {
++				return TomorrowAt(9);
++			});
++			add(T(u"Через неделю"_q), [] {
++				return base::unixtime::now() + 7 * 86400;
++			});
++		},
++	});
++
++	// Bookmarks.
++	const auto key = BookmarkKey(item);
++	const auto bookmarked = (FindBookmark(Bookmarks(), key) >= 0);
++	menu->addAction(
++		bookmarked
++			? T(u"Убрать из закладок"_q)
++			: T(u"В закладки"_q),
++		[=] {
++			auto list = Bookmarks();
++			const auto index = FindBookmark(list, key);
++			if (index >= 0) {
++				list.removeAt(index);
++			} else if (const auto item = findItem()) {
++				list.push_front(key
++					+ '\t'
++					+ QString::number(base::unixtime::now())
++					+ '\t'
++					+ Snippet(item));
++				while (list.size() > kMaxBookmarks) {
++					list.pop_back();
++				}
++			}
++			SaveBookmarks(list);
++			if (const auto window = session->tryResolveWindow()) {
++				window->showToast(index >= 0
++					? T(u"Убрано из закладок"_q)
++					: T(u"Добавлено в закладки (меню ☰ → «Закладки»)"_q));
++			}
++		},
++		&st::menuIconFave);
++
++	if (!text.trimmed().isEmpty()) {
++		// Latin <-> Cyrillic.
++		menu->addAction(ConvertScriptTitle(text), [=] {
++			if (const auto item = findItem()) {
++				ShowConvertedBox(item);
++			}
++		}, &st::menuIconCopy);
++
++		// Translate to Uzbek.
++		menu->addAction(T(u"На узбекский"_q), [=] {
++			const auto item = findItem();
++			const auto window = session->tryResolveWindow();
++			if (!item || !window) {
++				return;
++			}
++			ForceNextTranslateTo(LanguageId{ QLocale::Uzbek });
++			window->show(Box(
++				Ui::TranslateBox,
++				item->history()->peer,
++				item->id,
++				item->originalText(),
++				item->forbidsForward()));
++		}, &st::menuIconTranslate);
++	}
++}
++
++void ShowBookmarksBox(not_null<Window::SessionController*> controller) {
++	const auto session = &controller->session();
++	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(T(u"Закладки"_q)));
++		box->setWidth(st::boxWideWidth);
++		const auto list = Bookmarks();
++		if (list.isEmpty()) {
++			box->addRow(object_ptr<Ui::FlatLabel>(
++				box,
++				T(u"Закладок пока нет. Правый клик по сообщению → «В закладки»."_q),
++				st::boxLabel));
++		}
++		for (const auto &line : list) {
++			const auto parts = line.split('\t');
++			if (parts.size() < 4) {
++				continue;
++			}
++			const auto peerId = PeerId(parts[0].toULongLong());
++			const auto msgId = MsgId(parts[1].toLongLong());
++			const auto peer = session->data().peerLoaded(peerId);
++			const auto title = (peer ? peer->name() : T(u"Чат"_q))
++				+ u": "_q
++				+ parts.mid(3).join(' ');
++			const auto button = box->addRow(
++				object_ptr<Ui::SettingsButton>(
++					box,
++					rpl::single(title),
++					st::settingsButtonNoIcon),
++				style::margins());
++			button->setClickedCallback([=] {
++				box->closeBox();
++				controller->showPeerHistory(
++					peerId,
++					Window::SectionShow::Way::ClearStack,
++					msgId);
++			});
++		}
++		if (!list.isEmpty()) {
++			box->addLeftButton(rpl::single(T(u"Очистить"_q)), [=] {
++				SaveBookmarks({});
++				box->closeBox();
++			});
++		}
++		box->addButton(tr::lng_close(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_messages.h b/Telegram/SourceFiles/argram/argram_messages.h
+new file mode 100644
+index 0000000..a0e432c
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_messages.h
+@@ -0,0 +1,30 @@
++/*
++AR Gram for Windows: message menu items — remind, bookmarks,
++Latin <-> Cyrillic, translate to Uzbek.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "spellcheck/spellcheck_types.h"
++
++class HistoryItem;
++
++namespace Ui {
++class PopupMenu;
++} // namespace Ui
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++void AddMessageActions(not_null<Ui::PopupMenu*> menu, HistoryItem *item);
++
++void ShowBookmarksBox(not_null<Window::SessionController*> controller);
++
++// «На узбекский»: the next translate box translates to this language.
++void ForceNextTranslateTo(LanguageId language);
++[[nodiscard]] std::optional<LanguageId> TakeForcedTranslateTo();
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_translit.cpp b/Telegram/SourceFiles/argram/argram_translit.cpp
+new file mode 100644
+index 0000000..9d142b9
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_translit.cpp
+@@ -0,0 +1,227 @@
++/*
++AR Gram for Windows: Uzbek Latin <-> Cyrillic.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_translit.h"
++
++namespace ArGram {
++namespace {
++
++[[nodiscard]] bool IsApos(QChar c) {
++	const auto u = c.unicode();
++	return u == '\'' || u == 0x02BB || u == 0x02BC
++		|| u == 0x2018 || u == 0x2019 || u == '`';
++}
++
++[[nodiscard]] bool IsLetterOrApos(QChar c) {
++	return c.isLetter() || IsApos(c);
++}
++
++[[nodiscard]] bool IsVowelCyr(QChar c) {
++	static const auto vowels = QString::fromUtf8(
++		"аеёиоуўэюяыАЕЁИОУЎЭЮЯЫ");
++	return vowels.contains(c);
++}
++
++[[nodiscard]] QString CaseLike(const QString &out, bool upper, bool nextUpper) {
++	if (!upper || out.isEmpty()) {
++		return out;
++	}
++	if (out.size() > 1 && !nextUpper) {
++		return out.left(1).toUpper() + out.mid(1);
++	}
++	return out.toUpper();
++}
++
++[[nodiscard]] QString LatinFor(QChar lc, QChar prev, bool wordStart) {
++	switch (lc.unicode()) {
++	case 0x0430: return u"a"_q; // а
++	case 0x0431: return u"b"_q;
++	case 0x0432: return u"v"_q;
++	case 0x0433: return u"g"_q;
++	case 0x0434: return u"d"_q;
++	case 0x0435: // е
++		return (wordStart
++			|| IsVowelCyr(prev)
++			|| prev.unicode() == 0x044A
++			|| prev.unicode() == 0x044C) ? u"ye"_q : u"e"_q;
++	case 0x0451: return u"yo"_q; // ё
++	case 0x0436: return u"j"_q; // ж
++	case 0x0437: return u"z"_q;
++	case 0x0438: return u"i"_q;
++	case 0x0439: return u"y"_q; // й
++	case 0x043A: return u"k"_q;
++	case 0x043B: return u"l"_q;
++	case 0x043C: return u"m"_q;
++	case 0x043D: return u"n"_q;
++	case 0x043E: return u"o"_q;
++	case 0x043F: return u"p"_q;
++	case 0x0440: return u"r"_q;
++	case 0x0441: return u"s"_q;
++	case 0x0442: return u"t"_q;
++	case 0x0443: return u"u"_q;
++	case 0x0444: return u"f"_q;
++	case 0x0445: return u"x"_q; // х
++	case 0x0446: // ц
++		return (wordStart || !IsVowelCyr(prev)) ? u"s"_q : u"ts"_q;
++	case 0x0447: return u"ch"_q;
++	case 0x0448: return u"sh"_q;
++	case 0x0449: return u"sh"_q;
++	case 0x044A: return QString(QChar(0x02BC)); // ъ
++	case 0x044C: return QString(); // ь
++	case 0x044B: return u"i"_q; // ы
++	case 0x044D: return u"e"_q; // э
++	case 0x044E: return u"yu"_q;
++	case 0x044F: return u"ya"_q;
++	case 0x045E: return u"o"_q + QChar(0x02BB); // ў
++	case 0x049B: return u"q"_q; // қ
++	case 0x0493: return u"g"_q + QChar(0x02BB); // ғ
++	case 0x04B3: return u"h"_q; // ҳ
++	}
++	return QString(u'\0');
++}
++
++[[nodiscard]] QString CyrillicFor(QChar lc, bool wordStart) {
++	switch (lc.unicode()) {
++	case 'a': return QString::fromUtf8("а");
++	case 'b': return QString::fromUtf8("б");
++	case 'd': return QString::fromUtf8("д");
++	case 'e': return wordStart
++		? QString::fromUtf8("э")
++		: QString::fromUtf8("е");
++	case 'f': return QString::fromUtf8("ф");
++	case 'g': return QString::fromUtf8("г");
++	case 'h': return QString::fromUtf8("ҳ");
++	case 'i': return QString::fromUtf8("и");
++	case 'j': return QString::fromUtf8("ж");
++	case 'k': return QString::fromUtf8("к");
++	case 'l': return QString::fromUtf8("л");
++	case 'm': return QString::fromUtf8("м");
++	case 'n': return QString::fromUtf8("н");
++	case 'o': return QString::fromUtf8("о");
++	case 'p': return QString::fromUtf8("п");
++	case 'q': return QString::fromUtf8("қ");
++	case 'r': return QString::fromUtf8("р");
++	case 's': return QString::fromUtf8("с");
++	case 't': return QString::fromUtf8("т");
++	case 'u': return QString::fromUtf8("у");
++	case 'v': return QString::fromUtf8("в");
++	case 'x': return QString::fromUtf8("х");
++	case 'y': return QString::fromUtf8("й");
++	case 'z': return QString::fromUtf8("з");
++	case 'c': return QString::fromUtf8("с");
++	case 'w': return QString::fromUtf8("в");
++	}
++	return QString();
++}
++
++} // namespace
++
++bool IsMostlyCyrillic(const QString &text) {
++	auto cyr = 0;
++	auto lat = 0;
++	for (const auto c : text) {
++		const auto u = c.unicode();
++		if ((u >= 0x0400 && u <= 0x04FF)) {
++			++cyr;
++		} else if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) {
++			++lat;
++		}
++	}
++	return cyr > lat;
++}
++
++QString ToLatin(const QString &s) {
++	auto b = QString();
++	b.reserve(s.size() + 16);
++	const auto n = s.size();
++	for (auto i = 0; i != n; ++i) {
++		const auto c = s[i];
++		const auto lc = c.toLower();
++		const auto up = (c != lc);
++		const auto next = (i + 1 < n) ? s[i + 1] : QChar(u' ');
++		const auto nextUp = next.isUpper()
++			|| (!next.isLetter() && i > 0 && s[i - 1].isUpper());
++		const auto prev = (i > 0) ? s[i - 1] : QChar(u' ');
++		const auto wordStart = (i == 0) || !IsLetterOrApos(prev);
++		const auto r = LatinFor(lc, prev, wordStart);
++		if (r.size() == 1 && r[0] == QChar(u'\0')) {
++			b.append(c);
++			continue;
++		}
++		if (up && r.size() == 2 && r[1].unicode() == 0x02BB) {
++			b.append(r[0].toUpper()).append(r[1]);
++		} else {
++			b.append(CaseLike(r, up, nextUp));
++		}
++	}
++	return b;
++}
++
++QString ToCyrillic(const QString &s) {
++	auto b = QString();
++	b.reserve(s.size());
++	const auto n = s.size();
++	for (auto i = 0; i < n; ++i) {
++		const auto c = s[i];
++		const auto lc = c.toLower();
++		const auto up = (c != lc);
++		const auto next = (i + 1 < n) ? s[i + 1] : QChar(u' ');
++		const auto nlc = next.toLower();
++		const auto prev = (i > 0) ? s[i - 1] : QChar(u' ');
++		const auto wordStart = (i == 0) || !IsLetterOrApos(prev);
++		auto r = QString();
++		auto skip = 0;
++		if ((lc.unicode() == 'o' || lc.unicode() == 'g') && IsApos(next)) {
++			r = (lc.unicode() == 'o')
++				? QString::fromUtf8("ў")
++				: QString::fromUtf8("ғ");
++			skip = 1;
++		} else if (lc.unicode() == 's' && nlc.unicode() == 'h') {
++			r = QString::fromUtf8("ш");
++			skip = 1;
++		} else if (lc.unicode() == 'c' && nlc.unicode() == 'h') {
++			r = QString::fromUtf8("ч");
++			skip = 1;
++		} else if (lc.unicode() == 'y'
++			&& ((nlc.unicode() == 'o' && !(i + 2 < n && IsApos(s[i + 2])))
++				|| nlc.unicode() == 'u'
++				|| nlc.unicode() == 'a'
++				|| nlc.unicode() == 'e')) {
++			r = (nlc.unicode() == 'o')
++				? QString::fromUtf8("ё")
++				: (nlc.unicode() == 'u')
++				? QString::fromUtf8("ю")
++				: (nlc.unicode() == 'a')
++				? QString::fromUtf8("я")
++				: QString::fromUtf8("е");
++			skip = 1;
++		} else if (IsApos(c)) {
++			b.append((prev.isLetter() && i + 1 < n && next.isLetter())
++				? QString::fromUtf8("ъ")
++				: QString(c));
++			continue;
++		} else {
++			r = CyrillicFor(lc, wordStart);
++		}
++		if (r.isEmpty()) {
++			b.append(c);
++			continue;
++		}
++		b.append(up ? r.toUpper() : r);
++		i += skip;
++	}
++	return b;
++}
++
++QString ConvertScript(const QString &text) {
++	return IsMostlyCyrillic(text) ? ToLatin(text) : ToCyrillic(text);
++}
++
++QString ConvertScriptTitle(const QString &text) {
++	return IsMostlyCyrillic(text)
++		? QString::fromUtf8("Кирилл → Lotin")
++		: QString::fromUtf8("Lotin → Кирилл");
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_translit.h b/Telegram/SourceFiles/argram/argram_translit.h
+new file mode 100644
+index 0000000..6629946
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_translit.h
+@@ -0,0 +1,17 @@
++/*
++AR Gram for Windows: Uzbek Latin <-> Cyrillic.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace ArGram {
++
++[[nodiscard]] bool IsMostlyCyrillic(const QString &text);
++[[nodiscard]] QString ToLatin(const QString &text);
++[[nodiscard]] QString ToCyrillic(const QString &text);
++// Cyrillic text -> Latin, otherwise -> Cyrillic.
++[[nodiscard]] QString ConvertScript(const QString &text);
++// «Кирилл → Lotin» or «Lotin → Кирилл».
++[[nodiscard]] QString ConvertScriptTitle(const QString &text);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/boxes/translate_box.cpp b/Telegram/SourceFiles/boxes/translate_box.cpp
+index 962f809..f6f41f4 100644
+--- a/Telegram/SourceFiles/boxes/translate_box.cpp
++++ b/Telegram/SourceFiles/boxes/translate_box.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "boxes/translate_box.h"
++#include "argram/argram_messages.h" // AR Gram
+ #include "boxes/translate_box_content.h"
+ #include "lang/translate_provider.h"
+ 
+@@ -585,6 +586,9 @@ LanguageId ChooseTranslateTo(not_null<History*> history) {
+ }
+ 
+ LanguageId ChooseTranslateTo(LanguageId offeredFrom) {
++	if (const auto forced = ArGram::TakeForcedTranslateTo()) {
++		return *forced; // AR Gram: «На узбекский».
++	}
+ 	const auto &settings = Core::App().settings();
+ 	return ChooseTranslateTo(
+ 		offeredFrom,
+diff --git a/Telegram/SourceFiles/history/history_inner_widget.cpp b/Telegram/SourceFiles/history/history_inner_widget.cpp
+index df61c2a..91eca6f 100644
+--- a/Telegram/SourceFiles/history/history_inner_widget.cpp
++++ b/Telegram/SourceFiles/history/history_inner_widget.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/history_inner_widget.h"
++#include "argram/argram_messages.h" // AR Gram
+ 
+ #include "api/api_polls.h"
+ #include "chat_helpers/stickers_emoji_pack.h"
+@@ -3151,6 +3152,7 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
+ 		AyuUi::AddUserMessagesAction(_menu, item);
+ 		AyuUi::AddRepeatMessageAction(_menu, item, HistoryView::Context::History);
+ 		AyuUi::AddMessageDetailsAction(_menu, item);
++		ArGram::AddMessageActions(_menu, item);
+ 	};
+ 	const auto addPhotoActions = [&](not_null<PhotoData*> photo, HistoryItem *item) {
+ 		const auto media = photo->activeMediaView();
+diff --git a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+index 490737b..edf8dbc 100644
+--- a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/view/history_view_context_menu.h"
++#include "argram/argram_messages.h" // AR Gram
+ 
+ #include "api/api_attached_stickers.h"
+ #include "api/api_editing.h"
+@@ -1415,6 +1416,7 @@ void AddMessageActions(
+ 		AyuUi::AddUserMessagesAction(menu, request.item);
+ 		AyuUi::AddRepeatMessageAction(menu, request.item, context);
+ 		AyuUi::AddMessageDetailsAction(menu, request.item);
++		ArGram::AddMessageActions(menu, request.item);
+ 	}
+ 
+ 	AddPostLinkAction(menu, request);
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index ecd6f53..db69a4c 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/window_main_menu.h"
++#include "argram/argram_messages.h" // AR Gram
+ #include "argram/argram_phone.h" // AR Gram
+ #include "argram/argram_settings.h" // AR Gram
+ 
+@@ -777,6 +778,12 @@ void MainMenu::setupMenu() {
+ 		)->setClickedCallback([=] {
+ 			ArGram::ShowChatByPhoneBox(controller);
+ 		});
++		addAction(
++			rpl::single(ArGram::T(u"Закладки"_q)),
++			{ &st::menuIconFave }
++		)->setClickedCallback([=] {
++			ArGram::ShowBookmarksBox(controller);
++		});
+ 
+ 		if (settings.showLReadToggleInDrawer()) {
+ 			addAction(
+-- 
+2.43.0
+

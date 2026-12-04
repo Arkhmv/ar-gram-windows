@@ -1,0 +1,390 @@
+From 5c648efa45933c7889f5f911f1d3c356cb85da60 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:54:57 +0000
+Subject: [PATCH 15/19] AR Gram: Uzbek holidays, contacts' birthdays, screen
+ time
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ Telegram/SourceFiles/argram/argram_daily.cpp  | 230 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_daily.h    |  17 ++
+ Telegram/SourceFiles/argram/argram_info.cpp   |   5 +
+ Telegram/SourceFiles/argram/argram_uz.cpp     |   5 +
+ .../ayu/ui/settings/settings_ayu.cpp          |  16 ++
+ 6 files changed, 275 insertions(+)
+ create mode 100644 Telegram/SourceFiles/argram/argram_daily.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_daily.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 296116d..c74813b 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -110,6 +110,8 @@ PRIVATE
+ set(ayugram_files
+         argram/argram_chats.cpp
+         argram/argram_chats.h
++        argram/argram_daily.cpp
++        argram/argram_daily.h
+         argram/argram_info.cpp
+         argram/argram_info.h
+         argram/argram_menu.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_daily.cpp b/Telegram/SourceFiles/argram/argram_daily.cpp
+new file mode 100644
+index 0000000..cadfdbd
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_daily.cpp
+@@ -0,0 +1,230 @@
++/*
++AR Gram for Windows: once a day — Uzbek holidays and contacts' birthdays;
++screen time in AR Gram.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_daily.h"
++
++#include "argram/argram_settings.h"
++#include "core/application.h"
++#include "data/components/promo_suggestions.h"
++#include "data/data_session.h"
++#include "data/data_user.h"
++#include "main/main_session.h"
++#include "window/window_controller.h"
++#include "window/window_session_controller.h"
++
++#include <QtCore/QDate>
++
++namespace ArGram {
++namespace {
++
++struct Holiday {
++	int month = 0;
++	int day = 0;
++	bool dayOff = false;
++	const char *ru = nullptr;
++	const char *uz = nullptr;
++};
++
++const Holiday kFixed[] = {
++	{ 1, 1, true, "Новый год", "Yangi yil" },
++	{ 1, 14, false, "День защитников Родины", "Vatan himoyachilari kuni" },
++	{ 3, 8, true, "Международный женский день", "Xalqaro xotin-qizlar kuni" },
++	{ 3, 21, true, "Навруз", "Navroʻz bayrami" },
++	{ 5, 9, true, "День памяти и почестей", "Xotira va qadrlash kuni" },
++	{ 9, 1, true, "День независимости", "Mustaqillik kuni" },
++	{ 10, 1, true, "День учителя", "Oʻqituvchi va murabbiylar kuni" },
++	{ 12, 8, false, "День Конституции", "Konstitutsiya kuni" },
++};
++
++struct MovingHoliday {
++	int year = 0;
++	int month = 0;
++	int day = 0;
++	const char *ru = nullptr;
++	const char *uz = nullptr;
++};
++
++// Eid dates are set each year by the Muslim Board; these are the expected ones.
++const MovingHoliday kMoving[] = {
++	{ 2027, 3, 10, "Рамазан хайит", "Ramazon hayiti" },
++	{ 2027, 5, 17, "Курбан хайит", "Qurbon hayiti" },
++	{ 2028, 2, 27, "Рамазан хайит", "Ramazon hayiti" },
++	{ 2028, 5, 5, "Курбан хайит", "Qurbon hayiti" },
++	{ 2029, 2, 15, "Рамазан хайит", "Ramazon hayiti" },
++	{ 2029, 4, 24, "Курбан хайит", "Qurbon hayiti" },
++};
++
++[[nodiscard]] bool IsUzbek() {
++	return T(u"Чат"_q) != u"Чат"_q;
++}
++
++[[nodiscard]] QString FindHoliday(QDate date, bool onlyDayOff) {
++	const auto uz = IsUzbek();
++	for (const auto &holiday : kFixed) {
++		if (holiday.month == date.month()
++			&& holiday.day == date.day()
++			&& (!onlyDayOff || holiday.dayOff)) {
++			return u"«"_q
++				+ QString::fromUtf8(uz ? holiday.uz : holiday.ru)
++				+ u"»"_q;
++		}
++	}
++	for (const auto &holiday : kMoving) {
++		if (holiday.year == date.year()
++			&& holiday.month == date.month()
++			&& holiday.day == date.day()) {
++			return u"«"_q
++				+ QString::fromUtf8(uz ? holiday.uz : holiday.ru)
++				+ u"»"_q;
++		}
++	}
++	return QString();
++}
++
++[[nodiscard]] QString HolidayText() {
++	const auto uz = IsUzbek();
++	const auto today = QDate::currentDate();
++	if (const auto name = FindHoliday(today, false); !name.isEmpty()) {
++		return uz
++			? (u"Bugun "_q + name + u"! Bayramingiz muborak!"_q)
++			: (u"Сегодня "_q + name + u"! С праздником!"_q);
++	}
++	if (const auto name = FindHoliday(today.addDays(1), true)
++		; !name.isEmpty()) {
++		return uz
++			? (u"Ertaga "_q + name + u" — dam olish kuni."_q)
++			: (u"Завтра "_q + name + u", выходной день."_q);
++	}
++	return QString();
++}
++
++// ---------- screen time ----------
++
++crl::time ActiveSince = 0;
++bool Subscribed = false;
++bool Deactivated = true;
++
++[[nodiscard]] QString DayKey(QDate date) {
++	return u"screen:"_q + date.toString(u"yyyyMMdd"_q);
++}
++
++void Flush() {
++	if (!ActiveSince) {
++		return;
++	}
++	const auto now = crl::now();
++	const auto spent = now - ActiveSince;
++	ActiveSince = now;
++	if (spent <= 0 || spent > 24 * 3600 * crl::time(1000)) {
++		return;
++	}
++	const auto key = DayKey(QDate::currentDate());
++	SetValue(key, QString::number(Value(key).toLongLong() + spent / 1000));
++}
++
++[[nodiscard]] QString FormatDuration(qint64 seconds) {
++	const auto minutes = seconds / 60;
++	const auto hours = minutes / 60;
++	const auto uz = IsUzbek();
++	if (hours > 0) {
++		return QString::number(hours)
++			+ (uz ? u" soat "_q : u" ч "_q)
++			+ QString::number(minutes % 60)
++			+ (uz ? u" daq"_q : u" мин"_q);
++	}
++	return QString::number(minutes) + (uz ? u" daq"_q : u" мин"_q);
++}
++
++void SubscribeActivity() {
++	if (Subscribed) {
++		return;
++	}
++	Subscribed = true;
++	static auto lifetime = rpl::lifetime();
++	Core::App().appDeactivatedValue(
++	) | rpl::on_next([](bool deactivated) {
++		Deactivated = deactivated;
++		if (deactivated) {
++			Flush();
++			ActiveSince = 0;
++		} else if (!ActiveSince) {
++			ActiveSince = crl::now();
++		}
++	}, lifetime);
++}
++
++void ShowDailyToasts() {
++	const auto today = QDate::currentDate().toString(u"yyyy-MM-dd"_q);
++	if (Value(u"dailyShown"_q) == today) {
++		return;
++	}
++	const auto window = Core::App().activePrimaryWindow();
++	const auto controller = window ? window->sessionController() : nullptr;
++	if (!controller || Deactivated) {
++		return;
++	}
++	SetValue(u"dailyShown"_q, today);
++	if (Flag(u"holidays"_q, true)) {
++		if (const auto text = HolidayText(); !text.isEmpty()) {
++			controller->showToast(text, 8 * crl::time(1000));
++		}
++	}
++	if (Flag(u"birthdays"_q, true)) {
++		const auto session = &controller->session();
++		const auto weak = base::make_weak(controller);
++		session->promoSuggestions().requestContactBirthdays([=] {
++			const auto strong = weak.get();
++			if (!strong) {
++				return;
++			}
++			const auto ids = session->promoSuggestions().knownBirthdaysToday();
++			if (!ids || ids->empty()) {
++				return;
++			}
++			auto names = QStringList();
++			for (const auto &id : *ids) {
++				if (const auto user = session->data().userLoaded(id)) {
++					names.push_back(user->name());
++				}
++			}
++			if (names.isEmpty()) {
++				return;
++			}
++			strong->showToast(
++				QString::fromUtf8("\xF0\x9F\x8E\x82 ")
++					+ (IsUzbek()
++						? u"Bugun tugʻilgan kun: "_q
++						: u"Сегодня день рождения: "_q)
++					+ names.join(u", "_q),
++				8 * crl::time(1000));
++		});
++	}
++}
++
++} // namespace
++
++void DailyTick() {
++	SubscribeActivity();
++	Flush();
++	ShowDailyToasts();
++}
++
++QString ScreenTimeToday() {
++	Flush();
++	return FormatDuration(Value(DayKey(QDate::currentDate())).toLongLong());
++}
++
++QString ScreenTimeWeek() {
++	Flush();
++	auto sum = qint64(0);
++	auto date = QDate::currentDate();
++	for (auto i = 0; i != 7; ++i) {
++		sum += Value(DayKey(date)).toLongLong();
++		date = date.addDays(-1);
++	}
++	return FormatDuration(sum);
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_daily.h b/Telegram/SourceFiles/argram/argram_daily.h
+new file mode 100644
+index 0000000..b0f1f9c
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_daily.h
+@@ -0,0 +1,17 @@
++/*
++AR Gram for Windows: once a day — Uzbek holidays and contacts' birthdays;
++screen time in AR Gram.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace ArGram {
++
++// Called every minute and when the app starts.
++void DailyTick();
++
++// «1 ч 20 мин» spent in AR Gram today / in 7 days.
++[[nodiscard]] QString ScreenTimeToday();
++[[nodiscard]] QString ScreenTimeWeek();
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_info.cpp b/Telegram/SourceFiles/argram/argram_info.cpp
+index 5850ec5..9ee25ee 100644
+--- a/Telegram/SourceFiles/argram/argram_info.cpp
++++ b/Telegram/SourceFiles/argram/argram_info.cpp
+@@ -5,6 +5,7 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ */
+ #include "argram/argram_info.h"
+ 
++#include "argram/argram_daily.h"
+ #include "argram/argram_settings.h"
+ #include "base/timer.h"
+ #include "base/unixtime.h"
+@@ -424,9 +425,13 @@ void StartInfo() {
+ 	timer = std::make_unique<base::Timer>([] {
+ 		RefreshData();
+ 		RefreshTitle();
++		DailyTick();
+ 	});
+ 	timer->callEach(60 * crl::time(1000));
+ 	RefreshData();
++	crl::on_main([] {
++		DailyTick();
++	});
+ }
+ 
+ QString HeaderText() {
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+index 2c83adb..f45dd23 100644
+--- a/Telegram/SourceFiles/argram/argram_uz.cpp
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -21,6 +21,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Выключить призрак в этом чате"_q, u"Bu chatda arvohni oʻchirish"_q },
+ 		{ u"Город"_q, u"Shahar"_q },
+ 		{ u"Дата, например 25.12.2026"_q, u"Sana, masalan 25.12.2026"_q },
++		{ u"Дни рождения контактов"_q, u"Kontaktlarning tugʻilgan kunlari"_q },
+ 		{ u"Добавлено в закладки (меню ☰ → «Закладки»)"_q, u"Xatchoʻplarga qoʻshildi (☰ menyu → «Xatchoʻplar»)"_q },
+ 		{ u"Ещё раз"_q, u"Yana bir bor"_q },
+ 		{ u"Завтра в 9:00"_q, u"Ertaga soat 9:00 da"_q },
+@@ -29,6 +30,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Закреплено в AR Gram (сверх лимита Telegram)"_q, u"AR Gram’da qadaldi (Telegram chegarasidan tashqari)"_q },
+ 		{ u"Закрыть чат паролем"_q, u"Chatni parol bilan yopish"_q },
+ 		{ u"Имя"_q, u"Ism"_q },
++		{ u"Каждый день"_q, u"Har kuni"_q },
+ 		{ u"Копировать"_q, u"Nusxalash"_q },
+ 		{ u"Мой счётчик"_q, u"Mening hisoblagichim"_q },
+ 		{ u"На узбекский"_q, u"Oʻzbekchaga"_q },
+@@ -53,6 +55,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Повторите PIN-код"_q, u"PIN-kodni takrorlang"_q },
+ 		{ u"Повторять каждый месяц"_q, u"Har oy takrorlash"_q },
+ 		{ u"Погода"_q, u"Ob-havo"_q },
++		{ u"Праздники Узбекистана"_q, u"Oʻzbekiston bayramlari"_q },
+ 		{ u"Предупреждать о мошенниках в чатах с незнакомыми"_q, u"Notanishlar bilan chatlarda firibgarlardan ogohlantirish"_q },
+ 		{ u"При наборе o' и g' сами превращаются в oʻ и gʻ"_q, u"Yozayotganda o' va g' oʻzi oʻ va gʻ ga aylanadi"_q },
+ 		{ u"Придумайте PIN-код AR Gram"_q, u"AR Gram uchun PIN-kod oʻylab toping"_q },
+@@ -88,7 +91,9 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Через 1 час"_q, u"1 soatdan keyin"_q },
+ 		{ u"Через 3 часа"_q, u"3 soatdan keyin"_q },
+ 		{ u"Через неделю"_q, u"Bir haftadan keyin"_q },
++		{ u"Экранное время сегодня"_q, u"Bugungi ekran vaqti"_q },
+ 		{ u"до %1"_q, u"%1 gacha"_q },
++		{ u"за неделю"_q, u"hafta davomida"_q },
+ 		{ u"нет"_q, u"yoʻq"_q },
+ 		{ u"🔒 Чат закрыт"_q, u"🔒 Chat yopiq"_q },
+ 	};
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+index 411b4ca..38814e0 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+@@ -6,6 +6,7 @@
+ // Copyright @Radolyn, 2026
+ #include "ayu/ui/settings/settings_ayu.h"
+ 
++#include "argram/argram_daily.h"
+ #include "argram/argram_info.h"
+ #include "argram/argram_settings.h"
+ #include "ui/layers/generic_box.h"
+@@ -734,6 +735,21 @@ void BuildArGram(SectionBuilder &builder, AyuSectionBuilder &ayu) {
+ 		}(),
+ 		.setter = [](int index) { ArGram::SetCity(index); },
+ 	});
++	ayu.addSectionDivider();
++	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Каждый день"_q)));
++	flag(u"holidays"_q, true, ArGram::T(u"Праздники Узбекистана"_q));
++	flag(u"birthdays"_q, true, ArGram::T(u"Дни рождения контактов"_q));
++	builder.addButton({
++		.id = u"argram/screenTime"_q,
++		.title = rpl::single(ArGram::T(u"Экранное время сегодня"_q)),
++		.st = &st::settingsButtonNoIcon,
++		.label = rpl::single(ArGram::ScreenTimeToday()
++			+ u" \u00B7 "_q
++			+ ArGram::T(u"за неделю"_q)
++			+ ' '
++			+ ArGram::ScreenTimeWeek()),
++	});
++
+ 	const auto controller = builder.controller();
+ 	builder.addButton({
+ 		.id = u"argram/countdown"_q,
+-- 
+2.43.0
+

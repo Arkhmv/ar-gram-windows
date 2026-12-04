@@ -1,0 +1,580 @@
+From 300511ab2c48d4ffea2d6caf99073ca03f9cf937 Mon Sep 17 00:00:00 2001
+From: AR Gram <argram@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:35:07 +0000
+Subject: [PATCH 05/19] AR Gram: no Premium/Stars by default, scam warnings,
+ chat by phone number, former names in profile
+
+---
+ Telegram/CMakeLists.txt                       |   6 +
+ Telegram/SourceFiles/argram/argram_names.cpp  |  60 +++++++++
+ Telegram/SourceFiles/argram/argram_names.h    |  15 +++
+ Telegram/SourceFiles/argram/argram_phone.cpp  |  66 +++++++++
+ Telegram/SourceFiles/argram/argram_phone.h    |  17 +++
+ Telegram/SourceFiles/argram/argram_scam.cpp   | 127 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_scam.h     |  21 +++
+ .../SourceFiles/argram/argram_settings.cpp    |   4 +
+ Telegram/SourceFiles/argram/argram_settings.h |   4 +
+ Telegram/SourceFiles/ayu/ayu_settings.h       |   2 +-
+ Telegram/SourceFiles/data/data_user.cpp       |   7 +
+ .../info/profile/info_profile_actions.cpp     |   9 ++
+ Telegram/SourceFiles/main/main_session.cpp    |   8 +-
+ Telegram/SourceFiles/mainwidget.cpp           |   2 +
+ .../SourceFiles/window/window_main_menu.cpp   |  10 ++
+ .../SourceFiles/window/window_peer_menu.cpp   |   4 +
+ 16 files changed, 358 insertions(+), 4 deletions(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_names.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_names.h
+ create mode 100644 Telegram/SourceFiles/argram/argram_phone.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_phone.h
+ create mode 100644 Telegram/SourceFiles/argram/argram_scam.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_scam.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 80888e2..51a253b 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -112,6 +112,12 @@ set(ayugram_files
+         argram/argram_chats.h
+         argram/argram_menu.cpp
+         argram/argram_menu.h
++        argram/argram_names.cpp
++        argram/argram_names.h
++        argram/argram_phone.cpp
++        argram/argram_phone.h
++        argram/argram_scam.cpp
++        argram/argram_scam.h
+         argram/argram_settings.cpp
+         argram/argram_settings.h
+         ayu/ayu_worker.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_names.cpp b/Telegram/SourceFiles/argram/argram_names.cpp
+new file mode 100644
+index 0000000..1873a4f
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_names.cpp
+@@ -0,0 +1,60 @@
++/*
++AR Gram for Windows: former names of people (shown in the profile).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_names.h"
++
++#include "argram/argram_settings.h"
++#include "base/unixtime.h"
++
++#include <QtCore/QDateTime>
++
++namespace ArGram {
++namespace {
++
++constexpr auto kMaxNames = 20;
++
++[[nodiscard]] QString Key(PeerId peer) {
++	return u"names:"_q + QString::number(peer.value);
++}
++
++} // namespace
++
++void RememberName(PeerId peer, const QString &oldName) {
++	const auto name = oldName.trimmed();
++	if (!peer || name.isEmpty()) {
++		return;
++	}
++	auto lines = Value(Key(peer)).split('\n', Qt::SkipEmptyParts);
++	if (!lines.isEmpty() && lines.front().section('\t', 1) == name) {
++		return;
++	}
++	lines.push_front(QString::number(base::unixtime::now())
++		+ '\t'
++		+ name);
++	while (lines.size() > kMaxNames) {
++		lines.pop_back();
++	}
++	SetValue(Key(peer), lines.join('\n'));
++}
++
++QString FormerNamesText(PeerId peer) {
++	const auto lines = Value(Key(peer)).split('\n', Qt::SkipEmptyParts);
++	auto parts = QStringList();
++	for (const auto &line : lines) {
++		const auto when = line.section('\t', 0, 0).toLongLong();
++		const auto name = line.section('\t', 1);
++		if (name.isEmpty()) {
++			continue;
++		}
++		const auto date = QDateTime::fromSecsSinceEpoch(when).date();
++		parts.push_back(name
++			+ u" ("_q
++			+ T(u"до "_q)
++			+ date.toString(u"dd.MM.yyyy"_q)
++			+ ')');
++	}
++	return parts.join(u", "_q);
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_names.h b/Telegram/SourceFiles/argram/argram_names.h
+new file mode 100644
+index 0000000..07acd21
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_names.h
+@@ -0,0 +1,15 @@
++/*
++AR Gram for Windows: former names of people (shown in the profile).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_peer_id.h"
++
++namespace ArGram {
++
++void RememberName(PeerId peer, const QString &oldName);
++// «Иван Петров (до 03.12.2026), Ваня (до 01.11.2026)» or empty.
++[[nodiscard]] QString FormerNamesText(PeerId peer);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_phone.cpp b/Telegram/SourceFiles/argram/argram_phone.cpp
+new file mode 100644
+index 0000000..e96130c
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_phone.cpp
+@@ -0,0 +1,66 @@
++/*
++AR Gram for Windows: «Написать по номеру».
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_phone.h"
++
++#include "argram/argram_settings.h"
++#include "lang/lang_keys.h"
++#include "ui/layers/generic_box.h"
++#include "ui/widgets/fields/input_field.h"
++#include "window/window_session_controller.h"
++#include "window/window_session_controller_link_info.h"
++#include "styles/style_layers.h"
++#include "styles/style_boxes.h"
++
++namespace ArGram {
++namespace {
++
++[[nodiscard]] QString NormalizePhone(const QString &text) {
++	auto digits = QString();
++	for (const auto ch : text) {
++		if (ch.isDigit()) {
++			digits.append(ch);
++		}
++	}
++	if (digits.size() == 9) {
++		digits = u"998"_q + digits;
++	}
++	return digits;
++}
++
++} // namespace
++
++void ShowChatByPhoneBox(not_null<Window::SessionController*> controller) {
++	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(T(u"Написать по номеру"_q)));
++		const auto field = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			rpl::single(T(u"Номер, например 90 123 45 67"_q))));
++		box->setFocusCallback([=] {
++			field->setFocusFast();
++		});
++		const auto submit = [=] {
++			const auto phone = NormalizePhone(field->getLastText());
++			if (phone.size() < 7) {
++				field->showError();
++				return;
++			}
++			box->closeBox();
++			controller->showPeerByLink(Window::PeerByLinkInfo{
++				.phone = phone,
++			});
++		};
++		field->submits(
++		) | rpl::on_next([=] {
++			submit();
++		}, field->lifetime());
++		box->addButton(rpl::single(T(u"Открыть чат"_q)), submit);
++		box->addButton(tr::lng_cancel(), [=] {
++			box->closeBox();
++		});
++	}));
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_phone.h b/Telegram/SourceFiles/argram/argram_phone.h
+new file mode 100644
+index 0000000..56e944d
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_phone.h
+@@ -0,0 +1,17 @@
++/*
++AR Gram for Windows: «Написать по номеру».
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++// Opens a chat by phone number without adding a contact.
++// 9 digits are treated as an Uzbek number (+998).
++void ShowChatByPhoneBox(not_null<Window::SessionController*> controller);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_scam.cpp b/Telegram/SourceFiles/argram/argram_scam.cpp
+new file mode 100644
+index 0000000..9c1f787
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_scam.cpp
+@@ -0,0 +1,127 @@
++/*
++AR Gram for Windows: warning about possible scam from strangers.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_scam.h"
++
++#include "argram/argram_settings.h"
++#include "base/call_delayed.h"
++#include "core/mime_type.h"
++#include "data/data_document.h"
++#include "data/data_media_types.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "data/data_user.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "history/view/history_view_element.h"
++#include "main/main_session.h"
++#include "ui/boxes/confirm_box.h"
++#include "window/window_session_controller.h"
++
++namespace ArGram {
++namespace {
++
++constexpr auto kCheckDelay = crl::time(1500);
++
++[[nodiscard]] bool IsStranger(not_null<PeerData*> peer) {
++	const auto user = peer->asUser();
++	return user
++		&& !user->isSelf()
++		&& !user->isBot()
++		&& !user->isServiceUser()
++		&& !user->isContact()
++		&& !user->isVerified();
++}
++
++[[nodiscard]] bool IsDangerousFile(not_null<DocumentData*> document) {
++	const auto name = document->filename();
++	if (name.endsWith(u".apk"_q, Qt::CaseInsensitive)) {
++		return true;
++	}
++	return !name.isEmpty()
++		&& (Core::DetectNameType(name) == Core::NameType::Executable);
++}
++
++[[nodiscard]] bool HasLink(const TextWithEntities &text) {
++	for (const auto &entity : text.entities) {
++		const auto type = entity.type();
++		if (type == EntityType::Url || type == EntityType::CustomUrl) {
++			return true;
++		}
++	}
++	return false;
++}
++
++// 0 - nothing, 1 - link, 2 - program file.
++[[nodiscard]] int FindDanger(not_null<History*> history) {
++	auto result = 0;
++	for (const auto &block : history->blocks) {
++		for (const auto &view : block->messages) {
++			const auto item = view->data();
++			if (item->out()) {
++				continue;
++			}
++			if (const auto media = item->media()) {
++				if (const auto document = media->document()) {
++					if (IsDangerousFile(document)) {
++						return 2;
++					}
++				}
++			}
++			if (HasLink(item->originalText())) {
++				result = 1;
++			}
++		}
++	}
++	return result;
++}
++
++void Check(
++		not_null<Window::SessionController*> controller,
++		PeerId peerId) {
++	if (!Flag(u"scamWarnings"_q, true)) {
++		return;
++	}
++	const auto key = u"scamWarned:"_q + QString::number(peerId.value);
++	if (!Value(key).isEmpty()) {
++		return;
++	}
++	const auto peer = controller->session().data().peerLoaded(peerId);
++	if (!peer || !IsStranger(peer)) {
++		return;
++	}
++	const auto history = controller->session().data().historyLoaded(peer);
++	if (!history) {
++		return;
++	}
++	const auto danger = FindDanger(history);
++	if (!danger) {
++		return;
++	}
++	SetValue(key, u"1"_q);
++	const auto text = (danger == 2)
++		? T(u"⚠️ Осторожно: этот человек не в ваших контактах и прислал "
++			"программу (файл .exe, .apk и т.п.).\n\nНе открывайте файл, "
++			"если не уверены, кто это. Мошенники так крадут аккаунты "
++			"и деньги."_q)
++		: T(u"⚠️ Осторожно: этот человек не в ваших контактах и прислал "
++			"ссылку.\n\nНе вводите на сайтах коды из SMS и Telegram, "
++			"пароли и данные карты."_q);
++	controller->show(Ui::MakeInformBox(text));
++}
++
++} // namespace
++
++void CheckScamLater(
++		not_null<Window::SessionController*> controller,
++		PeerId peer) {
++	if (!peer) {
++		return;
++	}
++	base::call_delayed(kCheckDelay, controller.get(), [=] {
++		Check(controller, peer);
++	});
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_scam.h b/Telegram/SourceFiles/argram/argram_scam.h
+new file mode 100644
+index 0000000..8b40a59
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_scam.h
+@@ -0,0 +1,21 @@
++/*
++AR Gram for Windows: warning about possible scam from strangers.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_peer_id.h"
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace ArGram {
++
++// Called when a chat is opened: once per chat, if a stranger sent
++// a link or a program file, shows a warning.
++void CheckScamLater(
++	not_null<Window::SessionController*> controller,
++	PeerId peer);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_settings.cpp b/Telegram/SourceFiles/argram/argram_settings.cpp
+index 78aaf79..a8368a9 100644
+--- a/Telegram/SourceFiles/argram/argram_settings.cpp
++++ b/Telegram/SourceFiles/argram/argram_settings.cpp
+@@ -195,4 +195,8 @@ rpl::producer<> Changes() {
+ 	return Data().changes.events();
+ }
+ 
++bool HidePremium() {
++	return Flag(u"hidePremium"_q, true);
++}
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_settings.h b/Telegram/SourceFiles/argram/argram_settings.h
+index ce8b002..5b73c61 100644
+--- a/Telegram/SourceFiles/argram/argram_settings.h
++++ b/Telegram/SourceFiles/argram/argram_settings.h
+@@ -33,4 +33,8 @@ void SetValue(const QString &key, const QString &value);
+ 
+ [[nodiscard]] rpl::producer<> Changes();
+ 
++// «Без Premium и звёзд»: behave like in regions without Premium
++// (Premium accounts keep everything). On by default.
++[[nodiscard]] bool HidePremium();
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/ayu/ayu_settings.h b/Telegram/SourceFiles/ayu/ayu_settings.h
+index 8c70a55..7d8cf46 100644
+--- a/Telegram/SourceFiles/ayu/ayu_settings.h
++++ b/Telegram/SourceFiles/ayu/ayu_settings.h
+@@ -670,7 +670,7 @@ private:
+ 	rpl::variable<bool> _showEmojiButtonInMessageField = true;
+ 	rpl::variable<bool> _showMicrophoneButtonInMessageField = true;
+ 	rpl::variable<bool> _showAutoDeleteButtonInMessageField = true;
+-	rpl::variable<bool> _showGiftButtonInMessageField = true;
++	rpl::variable<bool> _showGiftButtonInMessageField = false; // AR Gram: no gifts by default
+ 	rpl::variable<bool> _showAiEditorButtonInMessageField = true;
+ 	rpl::variable<bool> _showAttachPopup = true;
+ 	rpl::variable<bool> _showEmojiPopup = true;
+diff --git a/Telegram/SourceFiles/data/data_user.cpp b/Telegram/SourceFiles/data/data_user.cpp
+index 486b0cd..55898da 100644
+--- a/Telegram/SourceFiles/data/data_user.cpp
++++ b/Telegram/SourceFiles/data/data_user.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "data/data_user.h"
++#include "argram/argram_names.h" // AR Gram
+ 
+ #include "api/api_credits.h"
+ #include "api/api_global_privacy.h"
+@@ -394,6 +395,12 @@ void UserData::setName(
+ 		}
+ 	}
+ 	const auto newFullName = langFullName(firstName, lastName);
++	if (!isSelf()
++		&& !name().isEmpty()
++		&& !newFullName.isEmpty()
++		&& name() != newFullName) {
++		ArGram::RememberName(id, name()); // AR Gram: former names.
++	}
+ 	updateNameDelayed(newFullName, newPhoneName, newUsername);
+ }
+ 
+diff --git a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+index d3aa858..736018d 100644
+--- a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
++++ b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+@@ -6,6 +6,8 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "info/profile/info_profile_actions.h"
++#include "argram/argram_names.h" // AR Gram
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "api/api_blocked_peers.h"
+ #include "api/api_chat_participants.h"
+@@ -1857,6 +1859,13 @@ Section DetailsFiller::makeInfo() {
+ 			).text->setLinksTrusted();
+ 		}
+ 
++		if (const auto former = ArGram::FormerNamesText(user->id)
++			; !former.isEmpty()) {
++			// AR Gram: former names.
++			addInfoLine(
++				rpl::single(ArGram::T(u"Раньше"_q)),
++				rpl::single(TextWithEntities{ former }));
++		}
+ 		{
+ 			const auto dataCenter = getPeerDC(_peer);
+ 			const auto idLabel = dataCenter.isEmpty() ? u"ID"_q : dataCenter;
+diff --git a/Telegram/SourceFiles/main/main_session.cpp b/Telegram/SourceFiles/main/main_session.cpp
+index 052d7ab..547e242 100644
+--- a/Telegram/SourceFiles/main/main_session.cpp
++++ b/Telegram/SourceFiles/main/main_session.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "main/main_session.h"
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "apiwrap.h"
+ #include "api/api_peer_colors.h"
+@@ -328,9 +329,10 @@ void Session::appConfigRefreshed() {
+ 	};
+ 
+ #ifndef OS_MAC_STORE
+-	_premiumPossible = !config.get<bool>(
+-		u"premium_purchase_blocked"_q,
+-		true);
++	_premiumPossible = !ArGram::HidePremium()
++		&& !config.get<bool>(
++			u"premium_purchase_blocked"_q,
++			true);
+ #endif // OS_MAC_STORE
+ 
+ 	_messagePrimaryEditedDate = config.get<bool>(
+diff --git a/Telegram/SourceFiles/mainwidget.cpp b/Telegram/SourceFiles/mainwidget.cpp
+index a149257..716dccf 100644
+--- a/Telegram/SourceFiles/mainwidget.cpp
++++ b/Telegram/SourceFiles/mainwidget.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "mainwidget.h"
+ #include "argram/argram_chats.h" // AR Gram
++#include "argram/argram_scam.h" // AR Gram
+ 
+ #include "api/api_updates.h"
+ #include "api/api_views.h"
+@@ -1455,6 +1456,7 @@ void MainWidget::showHistory(
+ 		return;
+ 	}
+ 	ArGram::ChatShown(peerId);
++	ArGram::CheckScamLater(_controller, peerId);
+ 	if (auto peer = session().data().peerLoaded(peerId)) {
+ 		if (peer->migrateTo()) {
+ 			peer = peer->migrateTo();
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index 642947a..ecd6f53 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -6,6 +6,8 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/window_main_menu.h"
++#include "argram/argram_phone.h" // AR Gram
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "apiwrap.h"
+ #include "base/event_filter.h"
+@@ -768,6 +770,14 @@ void MainMenu::setupMenu() {
+ 			controller->showPeerHistory(controller->session().user());
+ 		});
+ 
++		// AR Gram: open a chat by phone number.
++		addAction(
++			rpl::single(ArGram::T(u"Написать по номеру"_q)),
++			{ &st::menuIconPhone }
++		)->setClickedCallback([=] {
++			ArGram::ShowChatByPhoneBox(controller);
++		});
++
+ 		if (settings.showLReadToggleInDrawer()) {
+ 			addAction(
+ 				tr::ayu_LReadMessages(),
+diff --git a/Telegram/SourceFiles/window/window_peer_menu.cpp b/Telegram/SourceFiles/window/window_peer_menu.cpp
+index db1073f..8b1a15d 100644
+--- a/Telegram/SourceFiles/window/window_peer_menu.cpp
++++ b/Telegram/SourceFiles/window/window_peer_menu.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/window_peer_menu.h"
++#include "argram/argram_settings.h" // AR Gram
+ #include "argram/argram_menu.h" // AR Gram
+ 
+ #include "base/call_delayed.h"
+@@ -1677,6 +1678,9 @@ void Filler::addTTLSubmenu(bool addSeparator) {
+ }
+ 
+ void Filler::addSendGift() {
++	if (ArGram::HidePremium() && !_peer->session().premium()) {
++		return; // AR Gram: «Без Premium и звёзд».
++	}
+ 	const auto user = _peer->asUser();
+ 	const auto channel = _peer->asBroadcast();
+ 	if (!user && !channel) {
+-- 
+2.43.0
+

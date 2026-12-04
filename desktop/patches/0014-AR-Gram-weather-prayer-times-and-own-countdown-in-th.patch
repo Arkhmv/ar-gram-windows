@@ -1,0 +1,876 @@
+From 836e91116fe6e15025c34eaeeb716d061a5af4c3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:53:30 +0000
+Subject: [PATCH 14/19] AR Gram: weather, prayer times and own countdown in the
+ window title, amounts in sums
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ Telegram/SourceFiles/argram/argram_info.cpp   | 616 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_info.h     |  36 +
+ .../SourceFiles/argram/argram_messages.cpp    |  11 +
+ Telegram/SourceFiles/argram/argram_uz.cpp     |  12 +
+ .../ayu/ui/settings/settings_ayu.cpp          |  39 ++
+ Telegram/SourceFiles/window/main_window.cpp   |   6 +-
+ 7 files changed, 721 insertions(+), 1 deletion(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_info.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_info.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 4621ae4..296116d 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -110,6 +110,8 @@ PRIVATE
+ set(ayugram_files
+         argram/argram_chats.cpp
+         argram/argram_chats.h
++        argram/argram_info.cpp
++        argram/argram_info.h
+         argram/argram_menu.cpp
+         argram/argram_menu.h
+         argram/argram_messages.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_info.cpp b/Telegram/SourceFiles/argram/argram_info.cpp
+new file mode 100644
+index 0000000..5850ec5
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_info.cpp
+@@ -0,0 +1,616 @@
++/*
++AR Gram for Windows: the line in the window title (weather, the next prayer,
++own countdown) and currency in sums (Central Bank of Uzbekistan rates).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_info.h"
++
++#include "argram/argram_settings.h"
++#include "base/timer.h"
++#include "base/unixtime.h"
++#include "core/application.h"
++#include "lang/lang_keys.h"
++#include "ui/layers/generic_box.h"
++#include "ui/widgets/checkbox.h"
++#include "ui/widgets/fields/input_field.h"
++#include "ui/widgets/labels.h"
++#include "styles/style_boxes.h"
++#include "styles/style_layers.h"
++#include "mainwindow.h"
++#include "window/main_window.h"
++#include "window/window_controller.h"
++
++#include <QtCore/QDateTime>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QRegularExpression>
++#include <QtCore/QTimeZone>
++#include <QtNetwork/QNetworkAccessManager>
++#include <QtNetwork/QNetworkReply>
++#include <QtNetwork/QNetworkRequest>
++
++#include <array>
++#include <cmath>
++
++namespace ArGram {
++namespace {
++
++constexpr auto kWeatherEvery = 30 * 60;
++constexpr auto kRatesEvery = 6 * 3600;
++constexpr auto kWeatherValid = 6 * 3600;
++
++struct CityInfo {
++	const char *uz;
++	const char *ru;
++	double latitude;
++	double longitude;
++};
++
++const CityInfo kCities[] = {
++	{ "Toshkent", "Ташкент", 41.2995, 69.2401 },
++	{ "Samarqand", "Самарканд", 39.6542, 66.9597 },
++	{ "Buxoro", "Бухара", 39.7747, 64.4286 },
++	{ "Andijon", "Андижан", 40.7821, 72.3442 },
++	{ "Namangan", "Наманган", 40.9983, 71.6726 },
++	{ "Fargʻona", "Фергана", 40.3894, 71.7843 },
++	{ "Qarshi", "Карши", 38.8606, 65.7891 },
++	{ "Navoiy", "Навои", 40.0844, 65.3792 },
++	{ "Jizzax", "Джизак", 40.1158, 67.8422 },
++	{ "Termiz", "Термез", 37.2242, 67.2783 },
++	{ "Urganch", "Ургенч", 41.5500, 60.6333 },
++	{ "Nukus", "Нукус", 42.4531, 59.6103 },
++	{ "Guliston", "Гулистан", 40.4897, 68.7842 },
++};
++constexpr auto kCityCount = int(sizeof(kCities) / sizeof(kCities[0]));
++
++const char *kPrayerNames[] = {
++	"Bomdod", "Quyosh", "Peshin", "Asr", "Shom", "Xufton"
++};
++
++bool LoadingWeather = false;
++bool LoadingRates = false;
++
++[[nodiscard]] QNetworkAccessManager *Network() {
++	static auto result = (QNetworkAccessManager*)nullptr;
++	if (!result) {
++		result = new QNetworkAccessManager();
++	}
++	return result;
++}
++
++[[nodiscard]] bool IsUzbek() {
++	return T(u"Чат"_q) != u"Чат"_q;
++}
++
++[[nodiscard]] TimeId Now() {
++	return base::unixtime::now();
++}
++
++[[nodiscard]] TimeId ValueTime(const QString &key) {
++	return TimeId(Value(key).toLongLong());
++}
++
++void Get(const QString &url, Fn<void(QByteArray)> done) {
++	auto request = QNetworkRequest(QUrl(url));
++	request.setHeader(
++		QNetworkRequest::UserAgentHeader,
++		u"Mozilla/5.0 (Windows)"_q);
++	request.setTransferTimeout(15000);
++	const auto reply = Network()->get(request);
++	QObject::connect(reply, &QNetworkReply::finished, [=] {
++		const auto ok = (reply->error() == QNetworkReply::NoError);
++		const auto data = ok ? reply->readAll() : QByteArray();
++		reply->deleteLater();
++		done(data);
++	});
++}
++
++void RefreshData() {
++	const auto now = Now();
++	if (Flag(u"weather"_q, true)
++		&& !LoadingWeather
++		&& now - ValueTime(u"weatherTime"_q) > kWeatherEvery) {
++		LoadingWeather = true;
++		const auto city = City();
++		const auto &info = kCities[city];
++		Get(u"https://api.open-meteo.com/v1/forecast?latitude=%1&longitude=%2"
++			"&current=temperature_2m,weather_code&timezone=auto"_q
++				.arg(info.latitude, 0, 'f', 4)
++				.arg(info.longitude, 0, 'f', 4),
++			[=](QByteArray data) {
++				LoadingWeather = false;
++				const auto current = QJsonDocument::fromJson(
++					data).object().value(u"current"_q).toObject();
++				if (current.isEmpty()) {
++					return;
++				}
++				SetValue(
++					u"weatherTemp"_q,
++					QString::number(
++						current.value(u"temperature_2m"_q).toDouble()));
++				SetValue(
++					u"weatherCode"_q,
++					QString::number(
++						current.value(u"weather_code"_q).toInt()));
++				SetValue(u"weatherCity"_q, QString::number(city));
++				SetValue(u"weatherTime"_q, QString::number(Now()));
++				RefreshTitle();
++			});
++	}
++	if (!LoadingRates && now - ValueTime(u"ratesTime"_q) > kRatesEvery) {
++		LoadingRates = true;
++		Get(u"https://cbu.uz/uz/arkhiv-kursov-valyut/json/"_q, [](
++				QByteArray data) {
++			LoadingRates = false;
++			const auto list = QJsonDocument::fromJson(data).array();
++			if (list.isEmpty()) {
++				return;
++			}
++			for (const auto &entry : list) {
++				const auto object = entry.toObject();
++				const auto ccy = object.value(u"Ccy"_q).toString();
++				if (ccy != u"USD"_q && ccy != u"EUR"_q && ccy != u"RUB"_q) {
++					continue;
++				}
++				const auto rate = object.value(u"Rate"_q).toString().toDouble();
++				auto nominal = object.value(u"Nominal"_q).toString().toDouble();
++				if (nominal <= 0) {
++					nominal = 1.;
++				}
++				if (rate > 0) {
++					SetValue(u"rate_"_q + ccy, QString::number(rate / nominal));
++				}
++			}
++			SetValue(u"ratesTime"_q, QString::number(Now()));
++		});
++	}
++}
++
++[[nodiscard]] QString WeatherIcon(int code) {
++	if (code == 0) return QString::fromUtf8("\xE2\x98\x80\xEF\xB8\x8F");
++	if (code <= 2) return QString::fromUtf8("\xF0\x9F\x8C\xA4");
++	if (code == 3) return QString::fromUtf8("\xE2\x98\x81\xEF\xB8\x8F");
++	if (code == 45 || code == 48) return QString::fromUtf8("\xF0\x9F\x8C\xAB");
++	if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
++		return QString::fromUtf8("\xE2\x9D\x84\xEF\xB8\x8F");
++	}
++	if (code >= 95) return QString::fromUtf8("\xE2\x9B\x88");
++	return QString::fromUtf8("\xF0\x9F\x8C\xA7");
++}
++
++[[nodiscard]] QString WeatherShort() {
++	if (Now() - ValueTime(u"weatherTime"_q) > kWeatherValid
++		|| Value(u"weatherCity"_q).toInt() != City()
++		|| Value(u"weatherCity"_q).isEmpty()) {
++		return QString();
++	}
++	const auto t = int(std::lround(Value(u"weatherTemp"_q).toDouble()));
++	const auto sign = (t > 0)
++		? u"+"_q
++		: (t < 0)
++		? QString(QChar(0x2212))
++		: QString();
++	return WeatherIcon(Value(u"weatherCode"_q).toInt())
++		+ ' '
++		+ sign
++		+ QString::number(std::abs(t))
++		+ QChar(0x00B0);
++}
++
++// ---------- prayer times (same method as in the Android app) ----------
++
++constexpr auto kPi = 3.14159265358979323846;
++
++double dsin(double d) { return std::sin(d * kPi / 180.); }
++double dcos(double d) { return std::cos(d * kPi / 180.); }
++double dtan(double d) { return std::tan(d * kPi / 180.); }
++double darcsin(double x) { return std::asin(x) * 180. / kPi; }
++double darccos(double x) { return std::acos(x) * 180. / kPi; }
++double darctan2(double y, double x) { return std::atan2(y, x) * 180. / kPi; }
++double darccot(double x) { return std::atan(1. / x) * 180. / kPi; }
++double fixAngle(double a) {
++	a = a - 360. * std::floor(a / 360.);
++	return (a < 0) ? (a + 360.) : a;
++}
++double fixHour(double a) {
++	a = a - 24. * std::floor(a / 24.);
++	return (a < 0) ? (a + 24.) : a;
++}
++
++double Julian(int y, int m, int d) {
++	if (m <= 2) {
++		y -= 1;
++		m += 12;
++	}
++	const auto a = std::floor(y / 100.);
++	const auto b = 2 - a + std::floor(a / 4.);
++	return std::floor(365.25 * (y + 4716))
++		+ std::floor(30.6001 * (m + 1))
++		+ d
++		+ b
++		- 1524.5;
++}
++
++std::pair<double, double> Sun(double jd) {
++	const auto D = jd - 2451545.0;
++	const auto g = fixAngle(357.529 + 0.98560028 * D);
++	const auto q = fixAngle(280.459 + 0.98564736 * D);
++	const auto L = fixAngle(q + 1.915 * dsin(g) + 0.020 * dsin(2 * g));
++	const auto e = 23.439 - 0.00000036 * D;
++	const auto RA = darctan2(dcos(e) * dsin(L), dcos(L)) / 15.;
++	const auto eqt = q / 15. - fixHour(RA);
++	const auto decl = darcsin(dsin(e) * dsin(L));
++	return { decl, eqt };
++}
++
++double MidDay(double jd, double t) {
++	return fixHour(12 - Sun(jd + t).second);
++}
++
++double SunAngleTime(double jd, double lat, double angle, double t, bool ccw) {
++	const auto decl = Sun(jd + t).first;
++	const auto noon = MidDay(jd, t);
++	auto x = (-dsin(angle) - dsin(decl) * dsin(lat))
++		/ (dcos(decl) * dcos(lat));
++	x = std::max(-1., std::min(1., x));
++	const auto T = darccos(x) / 15.;
++	return noon + (ccw ? -T : T);
++}
++
++double AsrTime(double jd, double lat, double factor, double t) {
++	const auto decl = Sun(jd + t).first;
++	const auto angle = -darccot(factor + dtan(std::abs(lat - decl)));
++	return SunAngleTime(jd, lat, angle, t, false);
++}
++
++// Minutes from midnight (Uzbekistan time, UTC+5) for 6 times of the day.
++std::array<int, 6> PrayerTimes(QDate day) {
++	const auto &city = kCities[City()];
++	const auto lat = city.latitude;
++	const auto lng = city.longitude;
++	const auto tz = 5.;
++	const auto jd = Julian(day.year(), day.month(), day.day())
++		- lng / (15. * 24.);
++	double t[6] = { 5, 6, 12, 13, 18, 18 };
++	for (auto iter = 0; iter != 2; ++iter) {
++		double dp[6];
++		for (auto i = 0; i != 6; ++i) {
++			dp[i] = t[i] / 24.;
++		}
++		t[0] = SunAngleTime(jd, lat, 15, dp[0], true);
++		t[1] = SunAngleTime(jd, lat, 0.833, dp[1], true);
++		t[2] = MidDay(jd, dp[2]);
++		t[3] = AsrTime(jd, lat, 2, dp[3]);
++		t[4] = SunAngleTime(jd, lat, 0.833, dp[4], false);
++		t[5] = SunAngleTime(jd, lat, 15, dp[5], false);
++	}
++	const int adjust[6] = { 0, 0, 2, 0, 2, 0 };
++	auto result = std::array<int, 6>();
++	for (auto i = 0; i != 6; ++i) {
++		const auto h = t[i] + tz - lng / 15.;
++		result[i] = int(std::lround(fixHour(h) * 60)) + adjust[i];
++	}
++	return result;
++}
++
++QString HourMinute(int minutes) {
++	return u"%1:%2"_q
++		.arg((minutes / 60) % 24)
++		.arg(minutes % 60, 2, 10, QChar('0'));
++}
++
++QString NextPrayer() {
++	const auto now = QDateTime::currentDateTimeUtc().addSecs(5 * 3600);
++	const auto current = now.time().hour() * 60 + now.time().minute();
++	const auto today = now.date();
++	const auto times = PrayerTimes(today);
++	for (auto i = 0; i != 6; ++i) {
++		if (i == 1) {
++			continue; // Sunrise is not a prayer.
++		}
++		if (times[i] > current) {
++			return QString::fromUtf8(kPrayerNames[i])
++				+ ' '
++				+ HourMinute(times[i]);
++		}
++	}
++	return QString::fromUtf8(kPrayerNames[0])
++		+ ' '
++		+ HourMinute(PrayerTimes(today.addDays(1))[0]);
++}
++
++// ---------- own countdown ----------
++
++QString Countdown() {
++	const auto title = CountdownTitle();
++	auto target = CountdownDate();
++	if (title.isEmpty() || !target.isValid()) {
++		return QString();
++	}
++	const auto today = QDate::currentDate();
++	if (CountdownMonthly()) {
++		const auto day = target.day();
++		const auto inMonth = [&](QDate month) {
++			const auto first = QDate(month.year(), month.month(), 1);
++			return QDate(
++				first.year(),
++				first.month(),
++				std::min(day, first.daysInMonth()));
++		};
++		target = inMonth(today);
++		if (target < today) {
++			target = inMonth(today.addMonths(1));
++		}
++	}
++	const auto days = today.daysTo(target);
++	if (days < 0) {
++		return QString();
++	} else if (!days) {
++		return IsUzbek()
++			? (title + u" bugun!"_q)
++			: (title + u" сегодня!"_q);
++	}
++	return IsUzbek()
++		? (title + u"gacha "_q + QString::number(days) + u" kun"_q)
++		: (u"до «"_q + title + u"» "_q + QString::number(days) + u" дн."_q);
++}
++
++// ---------- currency ----------
++
++[[nodiscard]] double Rate(const QString &ccy) {
++	return Value(u"rate_"_q + ccy).toDouble();
++}
++
++[[nodiscard]] QString FormatSum(double sum) {
++	auto value = qint64(std::llround(sum));
++	if (value >= 10000) {
++		value = qint64(std::llround(sum / 100.)) * 100;
++	}
++	auto digits = QString::number(value);
++	for (auto i = digits.size() - 3; i > 0; i -= 3) {
++		digits.insert(i, QChar(0x00A0));
++	}
++	return digits + (IsUzbek() ? u" soʻm"_q : u" сум"_q);
++}
++
++[[nodiscard]] QString CurrencyCode(QString raw) {
++	raw = raw.toLower();
++	if (raw == u"$"_q
++		|| raw.startsWith(u"usd"_q)
++		|| raw.startsWith(u"долл"_q)
++		|| raw.startsWith(u"бакс"_q)
++		|| raw.startsWith(u"dollar"_q)) {
++		return u"USD"_q;
++	} else if (raw == QString(QChar(0x20AC))
++		|| raw.startsWith(u"eur"_q)
++		|| raw.startsWith(u"евро"_q)
++		|| raw.startsWith(u"evro"_q)
++		|| raw.startsWith(u"euro"_q)) {
++		return u"EUR"_q;
++	} else if (raw == QString(QChar(0x20BD))
++		|| raw.startsWith(u"rub"_q)
++		|| raw.startsWith(u"руб"_q)
++		|| raw == u"р."_q) {
++		return u"RUB"_q;
++	}
++	return QString();
++}
++
++[[nodiscard]] double ParseNumber(QString n) {
++	n.remove(' ');
++	n.remove(QChar(0x00A0));
++	// 1,000 / 1.000 = thousands; 1,5 / 1.50 = decimals.
++	const auto lastSep = std::max(n.lastIndexOf(','), n.lastIndexOf('.'));
++	if (lastSep >= 0 && n.size() - lastSep - 1 == 3) {
++		n.remove(',');
++		n.remove('.');
++	} else if (lastSep >= 0) {
++		auto integer = n.left(lastSep);
++		integer.remove(',');
++		integer.remove('.');
++		n = integer + '.' + n.mid(lastSep + 1);
++	}
++	return n.toDouble();
++}
++
++} // namespace
++
++void StartInfo() {
++	static auto timer = std::unique_ptr<base::Timer>();
++	if (timer) {
++		return;
++	}
++	timer = std::make_unique<base::Timer>([] {
++		RefreshData();
++		RefreshTitle();
++	});
++	timer->callEach(60 * crl::time(1000));
++	RefreshData();
++}
++
++QString HeaderText() {
++	auto parts = QStringList();
++	if (Flag(u"weather"_q, true)) {
++		if (const auto weather = WeatherShort(); !weather.isEmpty()) {
++			parts.push_back(weather);
++		}
++	}
++	if (Flag(u"prayerTimes"_q, true)) {
++		parts.push_back(NextPrayer());
++	}
++	if (const auto countdown = Countdown(); !countdown.isEmpty()) {
++		parts.push_back(countdown);
++	}
++	return parts.join(u" · "_q);
++}
++
++int City() {
++	const auto value = Value(u"city"_q);
++	const auto index = value.isEmpty() ? 1 : value.toInt(); // Samarkand.
++	return (index >= 0 && index < kCityCount) ? index : 1;
++}
++
++void SetCity(int index) {
++	SetValue(u"city"_q, QString::number(index));
++	SetValue(u"weatherTime"_q, QString());
++	RefreshData();
++	RefreshTitle();
++}
++
++QStringList CityNames() {
++	auto result = QStringList();
++	const auto uz = IsUzbek();
++	for (const auto &city : kCities) {
++		result.push_back(QString::fromUtf8(uz ? city.uz : city.ru));
++	}
++	return result;
++}
++
++QString CountdownTitle() {
++	return Value(u"countdownTitle"_q);
++}
++
++QDate CountdownDate() {
++	return QDate::fromString(Value(u"countdownDate"_q), u"yyyy-MM-dd"_q);
++}
++
++bool CountdownMonthly() {
++	return Flag(u"countdownMonthly"_q, false);
++}
++
++void SetCountdown(const QString &title, QDate date, bool monthly) {
++	SetValue(u"countdownTitle"_q, title.trimmed());
++	SetValue(
++		u"countdownDate"_q,
++		date.isValid() ? date.toString(u"yyyy-MM-dd"_q) : QString());
++	SetFlag(u"countdownMonthly"_q, monthly);
++	RefreshTitle();
++}
++
++QStringList CurrencyLines(const QString &text) {
++	auto result = QStringList();
++	if (!Flag(u"currency"_q, true) || text.size() < 2 || text.size() > 4000) {
++		return result;
++	}
++	static const auto number = u"(\\d{1,3}(?:[ \\x{00A0}.,]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)"_q;
++	static const auto multiplier = u"\\s?(k|к|тыс\\.?|ming|млн|mln|million|миллион\\w*)?"_q;
++	static const auto before = QRegularExpression(
++		u"([$\\x{20AC}\\x{20BD}])\\s?"_q + number + multiplier,
++		QRegularExpression::CaseInsensitiveOption
++			| QRegularExpression::UseUnicodePropertiesOption);
++	static const auto after = QRegularExpression(
++		number
++			+ multiplier
++			+ u"\\s?(\\$|\\x{20AC}|\\x{20BD}|usd|eur|rub|руб\\w*|р\\.|долл\\w*|бакс\\w*|dollar\\w*|evro|евро|euro|rubl\\w*)(?!\\p{L})"_q,
++		QRegularExpression::CaseInsensitiveOption
++			| QRegularExpression::UseUnicodePropertiesOption);
++	const auto collect = [&](
++			const QRegularExpression &re,
++			int numberGroup,
++			int multiplierGroup,
++			int currencyGroup) {
++		auto i = re.globalMatch(text);
++		while (i.hasNext() && result.size() < 3) {
++			const auto match = i.next();
++			const auto ccy = CurrencyCode(match.captured(currencyGroup));
++			if (ccy.isEmpty()) {
++				continue;
++			}
++			const auto rate = Rate(ccy);
++			if (rate <= 0) {
++				RefreshData();
++				continue;
++			}
++			auto value = ParseNumber(match.captured(numberGroup));
++			if (value <= 0) {
++				continue;
++			}
++			const auto mult = match.captured(multiplierGroup).toLower();
++			if (!mult.isEmpty()) {
++				if (mult.startsWith('k')
++					|| mult.startsWith(QChar(0x043A)) // к
++					|| mult.startsWith(u"тыс"_q)
++					|| mult.startsWith(u"ming"_q)) {
++					value *= 1000.;
++				} else {
++					value *= 1000000.;
++				}
++			}
++			if (value > 1e11) {
++				continue;
++			}
++			auto source = match.captured(0).trimmed();
++			if (source.size() > 24) {
++				source = source.left(24) + QChar(0x2026);
++			}
++			result.push_back(QChar(0x2248)
++				+ ' '
++				+ FormatSum(value * rate)
++				+ u"  ("_q
++				+ source
++				+ ')');
++		}
++	};
++	collect(before, 2, 3, 1);
++	if (result.isEmpty()) {
++		collect(after, 1, 2, 3);
++	}
++	return result;
++}
++
++void RefreshTitle() {
++	if (const auto window = Core::App().activePrimaryWindow()) {
++		window->widget()->updateTitle();
++	}
++}
++
++void CountdownBox(not_null<Ui::GenericBox*> box) {
++	box->setTitle(rpl::single(T(u"Мой счётчик"_q)));
++	box->addRow(object_ptr<Ui::FlatLabel>(
++		box,
++		T(u"Сколько дней осталось до вашего события. Видно в заголовке окна AR Gram."_q),
++		st::boxLabel));
++	const auto title = box->addRow(object_ptr<Ui::InputField>(
++		box,
++		st::defaultInputField,
++		rpl::single(T(u"Например: зарплата"_q)),
++		CountdownTitle()));
++	const auto date = CountdownDate();
++	const auto when = box->addRow(object_ptr<Ui::InputField>(
++		box,
++		st::defaultInputField,
++		rpl::single(T(u"Дата, например 25.12.2026"_q)),
++		date.isValid() ? date.toString(u"dd.MM.yyyy"_q) : QString()));
++	const auto monthly = box->addRow(object_ptr<Ui::Checkbox>(
++		box,
++		T(u"Повторять каждый месяц"_q),
++		CountdownMonthly(),
++		st::defaultBoxCheckbox));
++	box->setFocusCallback([=] {
++		title->setFocusFast();
++	});
++	box->addButton(tr::lng_settings_save(), [=] {
++		const auto text = title->getLastText().trimmed();
++		const auto parsed = QDate::fromString(
++			when->getLastText().trimmed(),
++			u"d.M.yyyy"_q);
++		if (!text.isEmpty() && !parsed.isValid()) {
++			when->showError();
++			return;
++		}
++		SetCountdown(text, parsed, monthly->checked());
++		box->closeBox();
++	});
++	if (!CountdownTitle().isEmpty()) {
++		box->addLeftButton(rpl::single(T(u"Убрать"_q)), [=] {
++			SetCountdown(QString(), QDate(), false);
++			box->closeBox();
++		});
++	}
++	box->addButton(tr::lng_cancel(), [=] {
++		box->closeBox();
++	});
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_info.h b/Telegram/SourceFiles/argram/argram_info.h
+new file mode 100644
+index 0000000..e859e4c
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_info.h
+@@ -0,0 +1,36 @@
++/*
++AR Gram for Windows: the line in the window title (weather, the next prayer,
++own countdown) and currency in sums (Central Bank of Uzbekistan rates).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace Ui {
++class GenericBox;
++} // namespace Ui
++
++namespace ArGram {
++
++// Starts the timers and the first update (once, after the app started).
++void StartInfo();
++
++// «☀️ +5° · Peshin 12:31 · до «зарплата» 5 дн.» or empty.
++[[nodiscard]] QString HeaderText();
++
++[[nodiscard]] int City();
++void SetCity(int index);
++[[nodiscard]] QStringList CityNames();
++
++// Own countdown: title + date (yyyy-MM-dd) + every month.
++[[nodiscard]] QString CountdownTitle();
++[[nodiscard]] QDate CountdownDate();
++[[nodiscard]] bool CountdownMonthly();
++void SetCountdown(const QString &title, QDate date, bool monthly);
++void CountdownBox(not_null<Ui::GenericBox*> box);
++
++// Lines «≈ 1 270 000 сум ($100)» for amounts in the text (max 3).
++[[nodiscard]] QStringList CurrencyLines(const QString &text);
++
++void RefreshTitle();
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_messages.cpp b/Telegram/SourceFiles/argram/argram_messages.cpp
+index 2406b10..3296f67 100644
+--- a/Telegram/SourceFiles/argram/argram_messages.cpp
++++ b/Telegram/SourceFiles/argram/argram_messages.cpp
+@@ -7,6 +7,7 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ 
+ #include "api/api_common.h"
+ #include "apiwrap.h"
++#include "argram/argram_info.h"
+ #include "argram/argram_names.h"
+ #include "argram/argram_settings.h"
+ #include "argram/argram_speech.h"
+@@ -310,6 +311,16 @@ void AddMessageActions(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
+ 			}
+ 		}, &st::menuIconCopy);
+ 
++		// Amounts in sums.
++		for (const auto &line : CurrencyLines(text)) {
++			menu->addAction(line, [=] {
++				QGuiApplication::clipboard()->setText(line);
++				if (const auto window = session->tryResolveWindow()) {
++					window->showToast(T(u"Скопировано"_q));
++				}
++			}, &st::menuIconCopy);
++		}
++
+ 		// Read aloud.
+ 		if (IsSpeaking()) {
+ 			menu->addAction(T(u"Остановить чтение"_q), [] {
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+index 6b2dd56..2c83adb 100644
+--- a/Telegram/SourceFiles/argram/argram_uz.cpp
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -14,10 +14,13 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"В закладки"_q, u"Xatchoʻplarga"_q },
+ 		{ u"Введите PIN-код AR Gram"_q, u"AR Gram PIN-kodini kiriting"_q },
+ 		{ u"Видно только вам, вместо «%1» в группах."_q, u"Faqat sizga koʻrinadi, guruhlarda «%1» oʻrniga."_q },
++		{ u"Время намаза"_q, u"Namoz vaqti"_q },
+ 		{ u"Вы ещё не переписывались"_q, u"Hali yozishmagansiz"_q },
+ 		{ u"Выбран из %1 участников"_q, u"%1 ta ishtirokchi orasidan tanlandi"_q },
+ 		{ u"Выделять его сообщения ⭐"_q, u"Uning xabarlarini ajratib koʻrsatish ⭐"_q },
+ 		{ u"Выключить призрак в этом чате"_q, u"Bu chatda arvohni oʻchirish"_q },
++		{ u"Город"_q, u"Shahar"_q },
++		{ u"Дата, например 25.12.2026"_q, u"Sana, masalan 25.12.2026"_q },
+ 		{ u"Добавлено в закладки (меню ☰ → «Закладки»)"_q, u"Xatchoʻplarga qoʻshildi (☰ menyu → «Xatchoʻplar»)"_q },
+ 		{ u"Ещё раз"_q, u"Yana bir bor"_q },
+ 		{ u"Завтра в 9:00"_q, u"Ertaga soat 9:00 da"_q },
+@@ -27,11 +30,13 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Закрыть чат паролем"_q, u"Chatni parol bilan yopish"_q },
+ 		{ u"Имя"_q, u"Ism"_q },
+ 		{ u"Копировать"_q, u"Nusxalash"_q },
++		{ u"Мой счётчик"_q, u"Mening hisoblagichim"_q },
+ 		{ u"На узбекский"_q, u"Oʻzbekchaga"_q },
+ 		{ u"Написать по номеру"_q, u"Raqam orqali yozish"_q },
+ 		{ u"Напоминание: "_q, u"Eslatma: "_q },
+ 		{ u"Напомнить"_q, u"Eslatish"_q },
+ 		{ u"Напомню в «Избранном» "_q, u"«Saqlanganlar»da eslataman: "_q },
++		{ u"Например: зарплата"_q, u"Masalan: maosh"_q },
+ 		{ u"Не выделять его сообщения"_q, u"Uning xabarlarini ajratmaslik"_q },
+ 		{ u"Не скрывать чат"_q, u"Chatni yashirmaslik"_q },
+ 		{ u"Не удалось получить список участников"_q, u"Ishtirokchilar roʻyxatini olib boʻlmadi"_q },
+@@ -46,6 +51,8 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Перевести на русский"_q, u"Ruschaga tarjima qilish"_q },
+ 		{ u"Перевести на узбекский"_q, u"Oʻzbekchaga tarjima qilish"_q },
+ 		{ u"Повторите PIN-код"_q, u"PIN-kodni takrorlang"_q },
++		{ u"Повторять каждый месяц"_q, u"Har oy takrorlash"_q },
++		{ u"Погода"_q, u"Ob-havo"_q },
+ 		{ u"Предупреждать о мошенниках в чатах с незнакомыми"_q, u"Notanishlar bilan chatlarda firibgarlardan ogohlantirish"_q },
+ 		{ u"При наборе o' и g' сами превращаются в oʻ и gʻ"_q, u"Yozayotganda o' va g' oʻzi oʻ va gʻ ga aylanadi"_q },
+ 		{ u"Придумайте PIN-код AR Gram"_q, u"AR Gram uchun PIN-kod oʻylab toping"_q },
+@@ -57,6 +64,8 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Раньше"_q, u"Avval"_q },
+ 		{ u"Своё имя"_q, u"Oʻz ismingiz"_q },
+ 		{ u"Своё имя для человека"_q, u"Odamga oʻz ismingizni berish"_q },
++		{ u"Сколько дней осталось до вашего события. Видно в заголовке окна AR Gram."_q, u"Voqeangizgacha necha kun qolgani. AR Gram oynasi sarlavhasida koʻrinadi."_q },
++		{ u"Скопировано"_q, u"Nusxa olindi"_q },
+ 		{ u"Скрывать «вступил / вышел» в группах"_q, u"Guruhlarda «qoʻshildi / chiqdi» xabarlarini yashirish"_q },
+ 		{ u"Скрытые чаты показаны до сворачивания AR Gram"_q, u"Yashirin chatlar AR Gram yigʻilguncha koʻrsatiladi"_q },
+ 		{ u"Скрытые чаты снова скрыты"_q, u"Yashirin chatlar yana berkitildi"_q },
+@@ -65,6 +74,8 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Случайный победитель"_q, u"Tasodifiy gʻolib"_q },
+ 		{ u"Снять пароль с чата"_q, u"Chatdan parolni olib tashlash"_q },
+ 		{ u"Собираю список участников…"_q, u"Ishtirokchilar roʻyxati yigʻilmoqda…"_q },
++		{ u"Строка в заголовке окна"_q, u"Oyna sarlavhasidagi qator"_q },
++		{ u"Суммы в долларах, евро и рублях — в сумах (правый клик по сообщению)"_q, u"Dollar, yevro va rubldagi summalar — soʻmda (xabarni oʻng tugma bilan bosing)"_q },
+ 		{ u"Текст скопирован"_q, u"Matn nusxalandi"_q },
+ 		{ u"Убрано из закладок"_q, u"Xatchoʻplardan olib tashlandi"_q },
+ 		{ u"Убрать"_q, u"Olib tashlash"_q },
+@@ -78,6 +89,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Через 3 часа"_q, u"3 soatdan keyin"_q },
+ 		{ u"Через неделю"_q, u"Bir haftadan keyin"_q },
+ 		{ u"до %1"_q, u"%1 gacha"_q },
++		{ u"нет"_q, u"yoʻq"_q },
+ 		{ u"🔒 Чат закрыт"_q, u"🔒 Chat yopiq"_q },
+ 	};
+ 	return result;
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+index e4b7711..411b4ca 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+@@ -6,7 +6,9 @@
+ // Copyright @Radolyn, 2026
+ #include "ayu/ui/settings/settings_ayu.h"
+ 
++#include "argram/argram_info.h"
+ #include "argram/argram_settings.h"
++#include "ui/layers/generic_box.h"
+ #include "lang_auto.h"
+ #include "ayu/ayu_settings.h"
+ #include "ayu/ui/ayu_userpic.h"
+@@ -709,6 +711,43 @@ void BuildArGram(SectionBuilder &builder, AyuSectionBuilder &ayu) {
+ 		u"hidePremium"_q,
+ 		true,
+ 		ArGram::T(u"Без Premium и звёзд (после перезапуска)"_q));
++	flag(
++		u"currency"_q,
++		true,
++		ArGram::T(u"Суммы в долларах, евро и рублях — в сумах (правый клик по сообщению)"_q));
++
++	ayu.addSectionDivider();
++	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Строка в заголовке окна"_q)));
++	flag(u"weather"_q, true, ArGram::T(u"Погода"_q));
++	flag(u"prayerTimes"_q, true, ArGram::T(u"Время намаза"_q));
++	ayu.addChooseButton({
++		.id = u"argram/city"_q,
++		.title = rpl::single(ArGram::T(u"Город"_q)),
++		.boxTitle = rpl::single(ArGram::T(u"Город"_q)),
++		.initialSelection = ArGram::City(),
++		.options = [] {
++			auto result = std::vector<QString>();
++			for (const auto &name : ArGram::CityNames()) {
++				result.push_back(name);
++			}
++			return result;
++		}(),
++		.setter = [](int index) { ArGram::SetCity(index); },
++	});
++	const auto controller = builder.controller();
++	builder.addButton({
++		.id = u"argram/countdown"_q,
++		.title = rpl::single(ArGram::T(u"Мой счётчик"_q)),
++		.st = &st::settingsButtonNoIcon,
++		.label = rpl::single(ArGram::CountdownTitle().isEmpty()
++			? ArGram::T(u"нет"_q)
++			: ArGram::CountdownTitle()),
++		.onClick = [=] {
++			if (controller) {
++				controller->show(Box(ArGram::CountdownBox));
++			}
++		},
++	});
+ }
+ 
+ const auto kMeta = BuildHelper({
+diff --git a/Telegram/SourceFiles/window/main_window.cpp b/Telegram/SourceFiles/window/main_window.cpp
+index 6f02c20..cdd5bf2 100644
+--- a/Telegram/SourceFiles/window/main_window.cpp
++++ b/Telegram/SourceFiles/window/main_window.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/main_window.h"
+ 
++#include "argram/argram_info.h" // AR Gram
+ #include "api/api_updates.h"
+ #include "storage/localstorage.h"
+ #include "platform/platform_specific.h"
+@@ -896,7 +897,10 @@ void MainWindow::updateTitle() {
+ 		return;
+ 	}
+ 
+-	const auto suffix = nativeTitleSuffix();
++	ArGram::StartInfo(); // AR Gram: weather, prayer times, countdown.
++	const auto header = ArGram::HeaderText();
++	const auto suffix = nativeTitleSuffix()
++		+ (header.isEmpty() ? QString() : (u"  \u00B7  "_q + header));
+ 	const auto settings = Core::App().settings().windowTitleContent();
+ 	const auto locked = Core::App().passcodeLocked();
+ 	const auto counter = settings.hideTotalUnread
+-- 
+2.43.0
+

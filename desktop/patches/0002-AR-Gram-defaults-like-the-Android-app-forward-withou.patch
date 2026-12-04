@@ -1,0 +1,63 @@
+From 63dca9093af0ac93ce9a5dcdf453fc47726d4e61 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 04:49:38 +0000
+Subject: [PATCH 02/19] AR Gram: defaults like the Android app (forward without
+ author; ads not hidden)
+
+---
+ Telegram/SourceFiles/ayu/ayu_settings.h            | 2 +-
+ Telegram/SourceFiles/data/data_types.h             | 4 ++--
+ Telegram/SourceFiles/ui/chat/forward_options_box.h | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/Telegram/SourceFiles/ayu/ayu_settings.h b/Telegram/SourceFiles/ayu/ayu_settings.h
+index 49e9bff..8c70a55 100644
+--- a/Telegram/SourceFiles/ayu/ayu_settings.h
++++ b/Telegram/SourceFiles/ayu/ayu_settings.h
+@@ -632,7 +632,7 @@ private:
+ 	rpl::variable<bool> _filtersEnabledInChats = false;
+ 	rpl::variable<bool> _hideFromBlocked = false;
+ 	rpl::variable<bool> _semiTransparentDeletedMessages = false;
+-	rpl::variable<bool> _disableAds = true;
++	rpl::variable<bool> _disableAds = false; // AR Gram: hiding ads breaks Telegram API rules, off by default
+ 	rpl::variable<bool> _disableStories = false;
+ 	rpl::variable<bool> _disableCustomBackgrounds = false;
+ 	rpl::variable<bool> _showOnlyAddedEmojisAndStickers = false;
+diff --git a/Telegram/SourceFiles/data/data_types.h b/Telegram/SourceFiles/data/data_types.h
+index 1387a5f..40aca99 100644
+--- a/Telegram/SourceFiles/data/data_types.h
++++ b/Telegram/SourceFiles/data/data_types.h
+@@ -403,7 +403,7 @@ enum class ViewRemovalReason : uchar {
+ 
+ struct ForwardDraft {
+ 	MessageIdsList ids;
+-	ForwardOptions options = ForwardOptions::PreserveInfo;
++	ForwardOptions options = ForwardOptions::NoSenderNames; // AR Gram: forward without author by default
+ 
+ 	friend inline auto operator<=>(
+ 		const ForwardDraft&,
+@@ -412,7 +412,7 @@ struct ForwardDraft {
+ 
+ struct ResolvedForwardDraft {
+ 	HistoryItemsList items;
+-	ForwardOptions options = ForwardOptions::PreserveInfo;
++	ForwardOptions options = ForwardOptions::NoSenderNames; // AR Gram: forward without author by default
+ };
+ 
+ } // namespace Data
+diff --git a/Telegram/SourceFiles/ui/chat/forward_options_box.h b/Telegram/SourceFiles/ui/chat/forward_options_box.h
+index 65db5fb..1dce36c 100644
+--- a/Telegram/SourceFiles/ui/chat/forward_options_box.h
++++ b/Telegram/SourceFiles/ui/chat/forward_options_box.h
+@@ -16,7 +16,7 @@ class AbstractCheckView;
+ struct ForwardOptions {
+ 	int sendersCount = 0;
+ 	int captionsCount = 0;
+-	bool dropNames = false;
++	bool dropNames = true; // AR Gram: forward without author by default
+ 	bool dropCaptions = false;
+ };
+ 
+-- 
+2.43.0
+

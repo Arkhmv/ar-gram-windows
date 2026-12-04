@@ -1,0 +1,210 @@
+From 69fc4f3eb57ab8a6901a87ec3b80c22f622f6daf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:59:39 +0000
+Subject: [PATCH 19/19] AR Gram: keep viewers of my stories after Telegram
+ stops showing them
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ .../SourceFiles/argram/argram_stories.cpp     | 122 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_stories.h  |  24 ++++
+ Telegram/SourceFiles/data/data_stories.cpp    |   3 +
+ 4 files changed, 151 insertions(+)
+ create mode 100644 Telegram/SourceFiles/argram/argram_stories.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_stories.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index b12e6c6..18a6cc7 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -132,6 +132,8 @@ set(ayugram_files
+         argram/argram_settings.h
+         argram/argram_speech.cpp
+         argram/argram_speech.h
++        argram/argram_stories.cpp
++        argram/argram_stories.h
+         argram/argram_text.cpp
+         argram/argram_text.h
+         argram/argram_themes.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_stories.cpp b/Telegram/SourceFiles/argram/argram_stories.cpp
+new file mode 100644
+index 0000000..a6c78cb
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_stories.cpp
+@@ -0,0 +1,122 @@
++/*
++AR Gram for Windows: viewers of my stories stay visible after Telegram
++stops showing them (only what Telegram gave while the list was open).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_stories.h"
++
++#include "argram/argram_settings.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "main/main_session.h"
++
++namespace ArGram {
++namespace {
++
++constexpr auto kMaxStories = 60;
++constexpr auto kMaxViewers = 1000;
++
++[[nodiscard]] QString Prefix(not_null<Data::Session*> owner) {
++	return u"storyViewers:"_q
++		+ QString::number(owner->session().userId().bare)
++		+ ':';
++}
++
++struct Remembered {
++	PeerId peer;
++	TimeId date = 0;
++};
++
++[[nodiscard]] std::vector<Remembered> Read(const QString &key) {
++	auto result = std::vector<Remembered>();
++	for (const auto &part : Value(key).split(',', Qt::SkipEmptyParts)) {
++		const auto peer = part.section(':', 0, 0).toULongLong();
++		const auto date = part.section(':', 1, 1).toLongLong();
++		if (peer) {
++			result.push_back({ PeerId(peer), TimeId(date) });
++		}
++	}
++	return result;
++}
++
++void Write(const QString &key, const std::vector<Remembered> &list) {
++	auto parts = QStringList();
++	for (const auto &entry : list) {
++		parts.push_back(QString::number(entry.peer.value)
++			+ ':'
++			+ QString::number(entry.date));
++	}
++	SetValue(key, parts.join(','));
++}
++
++void Touch(not_null<Data::Session*> owner, StoryId storyId) {
++	const auto indexKey = Prefix(owner) + u"index"_q;
++	auto index = Value(indexKey).split(',', Qt::SkipEmptyParts);
++	const auto id = QString::number(storyId);
++	if (index.contains(id)) {
++		return;
++	}
++	index.push_back(id);
++	while (index.size() > kMaxStories) {
++		SetValue(Prefix(owner) + index.front(), QString());
++		index.pop_front();
++	}
++	SetValue(indexKey, index.join(','));
++}
++
++} // namespace
++
++void MergeStoryViewers(
++		not_null<Data::Session*> owner,
++		StoryId storyId,
++		const QString &offset,
++		Data::StoryViews &slice) {
++	if (!offset.isEmpty()) {
++		return;
++	}
++	const auto key = Prefix(owner) + QString::number(storyId);
++	auto remembered = Read(key);
++	auto changed = false;
++	for (const auto &view : slice.list) {
++		if (view.repostId || view.forwardId) {
++			continue;
++		}
++		const auto i = ranges::find(remembered, view.peer->id, &Remembered::peer);
++		if (i == end(remembered)) {
++			remembered.push_back({ view.peer->id, view.date });
++			changed = true;
++		}
++	}
++	if (changed) {
++		if (int(remembered.size()) > kMaxViewers) {
++			remembered.erase(
++				begin(remembered),
++				begin(remembered) + (int(remembered.size()) - kMaxViewers));
++		}
++		Write(key, remembered);
++		Touch(owner, storyId);
++	}
++	if (!slice.nextOffset.isEmpty()) {
++		return; // Telegram still gives the whole list.
++	}
++	auto added = 0;
++	for (const auto &entry : remembered) {
++		const auto known = ranges::any_of(slice.list, [&](
++				const Data::StoryView &view) {
++			return (view.peer->id == entry.peer);
++		});
++		if (known) {
++			continue;
++		}
++		if (const auto peer = owner->peerLoaded(entry.peer)) {
++			slice.list.push_back({ .peer = peer, .date = entry.date });
++			++added;
++		}
++	}
++	if (added) {
++		slice.total = std::max(slice.total, int(slice.list.size()));
++		slice.views = std::max(slice.views, int(slice.list.size()));
++	}
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_stories.h b/Telegram/SourceFiles/argram/argram_stories.h
+new file mode 100644
+index 0000000..7882c57
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_stories.h
+@@ -0,0 +1,24 @@
++/*
++AR Gram for Windows: viewers of my stories stay visible after Telegram
++stops showing them (only what Telegram gave while the list was open).
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_story.h"
++
++namespace Data {
++class Session;
++} // namespace Data
++
++namespace ArGram {
++
++// First page of viewers of my story: remember them and add the ones
++// remembered earlier that Telegram does not give any more.
++void MergeStoryViewers(
++	not_null<Data::Session*> owner,
++	StoryId storyId,
++	const QString &offset,
++	Data::StoryViews &slice);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/data/data_stories.cpp b/Telegram/SourceFiles/data/data_stories.cpp
+index d0365b1..7b29133 100644
+--- a/Telegram/SourceFiles/data/data_stories.cpp
++++ b/Telegram/SourceFiles/data/data_stories.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "data/data_stories.h"
+ 
++#include "argram/argram_stories.h" // AR Gram
+ #include "base/unixtime.h"
+ #include "apiwrap.h"
+ #include "core/application.h"
+@@ -1680,6 +1681,8 @@ void Stories::sendViewsSliceRequest() {
+ 				}
+ 			});
+ 		}
++		// AR Gram: keep the viewers after Telegram stops showing them.
++		ArGram::MergeStoryViewers(_owner, _viewsStoryId, _viewsOffset, slice);
+ 		const auto fullId = FullStoryId{
+ 			.peer = _owner->session().userPeerId(),
+ 			.story = _viewsStoryId,
+-- 
+2.43.0
+

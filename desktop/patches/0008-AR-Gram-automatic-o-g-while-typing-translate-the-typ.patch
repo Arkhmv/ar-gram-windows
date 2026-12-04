@@ -1,0 +1,202 @@
+From 38fadab509711be217d407c59d668b39bdf77730 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:42:46 +0000
+Subject: [PATCH 08/19] =?UTF-8?q?AR=20Gram:=20automatic=20o=CA=BB/g=CA=BB?=
+ =?UTF-8?q?=20while=20typing,=20translate=20the=20typed=20text=20before=20?=
+ =?UTF-8?q?sending?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Telegram/CMakeLists.txt                       |   2 +
+ Telegram/SourceFiles/argram/argram_text.cpp   | 102 ++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_text.h     |  27 +++++
+ .../chat_helpers/message_field.cpp            |   5 +-
+ 4 files changed, 135 insertions(+), 1 deletion(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_text.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_text.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index bb8c8c5..5793417 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -122,6 +122,8 @@ set(ayugram_files
+         argram/argram_scam.h
+         argram/argram_settings.cpp
+         argram/argram_settings.h
++        argram/argram_text.cpp
++        argram/argram_text.h
+         argram/argram_translit.cpp
+         argram/argram_translit.h
+         ayu/ayu_worker.cpp
+diff --git a/Telegram/SourceFiles/argram/argram_text.cpp b/Telegram/SourceFiles/argram/argram_text.cpp
+new file mode 100644
+index 0000000..3867c29
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_text.cpp
+@@ -0,0 +1,102 @@
++/*
++AR Gram for Windows: message field helpers — automatic oʻ / gʻ while typing,
++translate the typed text before sending.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_text.h"
++
++#include "argram/argram_settings.h"
++#include "lang/translate_provider.h"
++#include "main/main_session.h"
++#include "ui/widgets/fields/input_field.h"
++
++#include <QtCore/QPointer>
++#include <QtWidgets/QMenu>
++
++namespace ArGram {
++namespace {
++
++constexpr auto kModifierLetterTurnedComma = ushort(0x02BB); // ʻ
++
++} // namespace
++
++const Ui::InstantReplaces &MessageFieldReplaces() {
++	static const auto result = [] {
++		auto result = Ui::InstantReplaces::Default();
++		if (Flag(u"uzApostrophe"_q, true)) {
++			const auto letters = { u'o', u'O', u'g', u'G' };
++			const auto apostrophes = {
++				QChar(u'\''),
++				QChar(u'`'),
++				QChar(ushort(0x2019)), // ’
++				QChar(ushort(0x2018)), // ‘
++			};
++			for (const auto letter : letters) {
++				for (const auto apostrophe : apostrophes) {
++					result.add(
++						QString(QChar(letter)) + apostrophe,
++						QString(QChar(letter))
++							+ QChar(kModifierLetterTurnedComma));
++				}
++			}
++		}
++		return result;
++	}();
++	return result;
++}
++
++void AddFieldTranslate(
++		not_null<Ui::InputField*> field,
++		not_null<Main::Session*> session) {
++	const auto weak = QPointer<Ui::InputField>(field.get());
++	const auto translate = [=](LanguageId to) {
++		const auto strong = weak.data();
++		if (!strong) {
++			return;
++		}
++		const auto text = strong->getTextWithTags().text;
++		if (text.trimmed().isEmpty()) {
++			return;
++		}
++		const auto provider = std::shared_ptr<Ui::TranslateProvider>(
++			Ui::CreateTranslateProvider(session));
++		provider->request(
++			Ui::TranslateProviderRequest{
++				.text = TextWithEntities{ text },
++			},
++			to,
++			[=](Ui::TranslateProviderResult result) {
++				const auto keep = provider; // Alive until the answer.
++				const auto strong = weak.data();
++				if (!strong || !result.text || result.text->text.isEmpty()) {
++					return;
++				}
++				// Only if the text was not changed while translating.
++				if (strong->getTextWithTags().text != text) {
++					return;
++				}
++				strong->setTextWithTags({ result.text->text, {} });
++				strong->setFocus();
++				strong->setCursorPosition(strong->getLastText().size());
++			});
++	};
++	field->addContextMenuHook([=](Ui::InputField::ContextMenuRequest request) {
++		const auto strong = weak.data();
++		if (!strong || strong->getLastText().trimmed().isEmpty()) {
++			return;
++		}
++		const auto menu = request.menu;
++		menu->addSeparator();
++		const auto add = [&](const QString &label, QLocale::Language to) {
++			const auto action = menu->addAction(label);
++			QObject::connect(action, &QAction::triggered, [=] {
++				translate(LanguageId{ to });
++			});
++		};
++		add(T(u"Перевести на узбекский"_q), QLocale::Uzbek);
++		add(T(u"Перевести на русский"_q), QLocale::Russian);
++		add(T(u"Перевести на английский"_q), QLocale::English);
++	});
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_text.h b/Telegram/SourceFiles/argram/argram_text.h
+new file mode 100644
+index 0000000..596421d
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_text.h
+@@ -0,0 +1,27 @@
++/*
++AR Gram for Windows: message field helpers — automatic oʻ / gʻ while typing,
++translate the typed text before sending.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++namespace Ui {
++class InputField;
++struct InstantReplaces;
++} // namespace Ui
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace ArGram {
++
++// Telegram instant replaces + «o' -> oʻ», «g' -> gʻ» (flag "uzApostrophe").
++[[nodiscard]] const Ui::InstantReplaces &MessageFieldReplaces();
++
++// «Перевести на узбекский / русский / английский» in the field's menu.
++void AddFieldTranslate(
++	not_null<Ui::InputField*> field,
++	not_null<Main::Session*> session);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/chat_helpers/message_field.cpp b/Telegram/SourceFiles/chat_helpers/message_field.cpp
+index b6ffc13..9371d63 100644
+--- a/Telegram/SourceFiles/chat_helpers/message_field.cpp
++++ b/Telegram/SourceFiles/chat_helpers/message_field.cpp
+@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "chat_helpers/message_field.h"
+ 
++#include "argram/argram_text.h"
++
+ #include "history/history_widget.h"
+ #include "history/history.h" // History::session
+ #include "history/history_item.h" // HistoryItem::originalText
+@@ -571,10 +573,11 @@ auto InitMessageFieldHandlers(MessageFieldHandlersArgs &&args)
+ 	}, [paused] {
+ 		return On(PowerSaving::kChatSpoiler) || paused();
+ 	});
+-	field->setInstantReplaces(Ui::InstantReplaces::Default());
++	field->setInstantReplaces(ArGram::MessageFieldReplaces()); // AR Gram
+ 	field->setInstantReplacesEnabled(
+ 		Core::App().settings().replaceEmojiValue(),
+ 		Core::App().settings().systemTextReplaceValue());
++	ArGram::AddFieldTranslate(field, session); // AR Gram
+ 	field->setMarkdownReplacesEnabled(rpl::single(Ui::MarkdownEnabledState{
+ 		Ui::MarkdownEnabled{
+ 			std::move(args.allowMarkdownTags),
+-- 
+2.43.0
+

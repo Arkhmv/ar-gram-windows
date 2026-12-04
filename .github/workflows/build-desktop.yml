@@ -1,0 +1,280 @@
+name: Build Windows
+
+# AR Gram for Windows = AyuGram Desktop (desktop/UPSTREAM) + our patches (desktop/patches).
+# Based on the official Telegram Desktop Windows workflow (.github/workflows/win.yml in tdesktop).
+#
+# The first run builds all third-party libraries (Qt, ffmpeg, WebRTC, ...), which can take
+# longer than the 6 h job limit. The library folder is saved to the cache even when that step
+# stops on its time limit, so simply run the workflow again: it continues where it stopped.
+
+on:
+  workflow_dispatch:
+    inputs:
+      only_libraries:
+        description: "Только подготовить библиотеки (без сборки AR Gram)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "desktop/patches/**"
+      - "desktop/UPSTREAM"
+      - "desktop/installer/**"
+      - "desktop/ci/**"
+      - ".github/workflows/build-desktop.yml"
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 358
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      # The Release compile of Telegram runs out of memory with the default page file
+      # (C1060 "out of heap space", C3859 "failed to create virtual memory for PCH").
+      - name: Bigger page file
+        uses: al-cheb/configure-pagefile-action@v1.4
+        with:
+          minimum-size: 16GB
+          maximum-size: 32GB
+          disk-root: "D:"
+
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - uses: actions/checkout@v5
+        with:
+          path: argram
+
+      - name: Get AyuGram Desktop and apply AR Gram patches
+        shell: bash
+        run: |
+          URL=$(sed -n 1p argram/desktop/UPSTREAM)
+          COMMIT=$(sed -n 2p argram/desktop/UPSTREAM)
+          git config --global user.email "argram@users.noreply.github.com"
+          git config --global user.name "AR Gram CI"
+          git config --global core.autocrlf false
+          git init -q "$TBUILD/tdesktop"
+          cd "$TBUILD/tdesktop"
+          git remote add origin "$URL"
+          git fetch -q --depth 1 origin "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 8 || git submodule update --init --recursive --jobs 8
+          shopt -s nullglob
+          for p in "$GITHUB_WORKSPACE"/argram/desktop/patches/*.patch; do
+            echo "Applying $(basename "$p")"
+            git am --3way "$p"
+          done
+          # Skip dump_syms (only for uploading crash symbols, which AR Gram does not do).
+          # Its Release project needs ATL, which the runner's Visual Studio does not have.
+          python - <<'PY'
+          p = 'Telegram/build/prepare/prepare.py'
+          s = open(p, encoding='utf-8').read()
+          for line in [
+              '    cd tools\\\\windows\\\\dump_syms\n',
+              '    gyp dump_syms.gyp --format=msvs\n',
+              '    msbuild -m dump_syms.vcxproj /property:Configuration=Release /property:Platform="x64" %ToolsetProp%\n',
+          ]:
+              assert line in s, line
+              s = s.replace(line, '', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+
+      - name: First set up
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/tdesktop/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake || true
+          echo "$(sha256sum $TBUILD/tdesktop/Telegram/build/prepare/prepare.py | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Native Tools Command Prompt
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: "14.44"
+
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Restore ThirdParty cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-third-party-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            win-third-party-${{ env.CACHE_KEY }}-
+            win-third-party-
+
+      - name: Restore Libraries cache
+        id: libs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: win-x64-libs-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            win-x64-libs-${{ env.CACHE_KEY }}-
+            win-x64-libs-
+
+      # Long on the first run. Stops itself before the 6 h job limit so the cache can be saved.
+      # No skip-release: AR Gram is built in Release, so the Release libraries are needed
+      # (the official tdesktop CI only builds Debug and passes skip-release).
+      - name: Libraries
+        id: libs
+        timeout-minutes: 285
+        continue-on-error: true
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Remove temporary build files (libraries not finished)
+        if: steps.libs.outcome != 'success'
+        shell: bash
+        run: find $LibrariesPath -type f '(' -name '*.pdb' -o -name '*.ilk' -o -name '*.tlog' -o -name '*.ipch' ')' -delete || true
+
+      - name: Free up some disk space
+        if: steps.libs.outcome == 'success'
+        shell: bash
+        run: find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete || true
+
+      - name: Save Libraries cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: win-x64-libs-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Save ThirdParty cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-third-party-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Libraries not finished yet
+        if: steps.libs.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::error::Библиотеки ещё не готовы (первая сборка очень долгая). Прогресс сохранён — запустите workflow ещё раз."
+          exit 1
+
+      # Compiled objects are cached too: the full compile takes about 4 hours, close to the
+      # 6 h job limit, so a run that stops continues from where the previous one ended.
+      - name: Restore build cache
+        if: inputs.only_libraries != true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TBUILD }}\tdesktop\out
+          key: win-x64-out-${{ github.run_id }}
+          restore-keys: |
+            win-x64-out-
+
+      - name: Keep file times of unchanged sources
+        if: inputs.only_libraries != true
+        shell: bash
+        run: python argram/desktop/ci/keep_mtimes.py "$TBUILD/tdesktop" "$TBUILD/tdesktop/out"
+
+      - name: Build AR Gram
+        id: build
+        if: inputs.only_libraries != true
+        timeout-minutes: 270
+        continue-on-error: true
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          cd %TBUILD%\tdesktop\Telegram
+          call configure.bat x64 ^
+          -D TDESKTOP_API_ID=%TG_API_ID% ^
+          -D TDESKTOP_API_HASH=%TG_API_HASH% ^
+          -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          if %errorlevel% neq 0 exit /b 1
+          rem One project at a time (memory).
+          cmake --build ..\out --config Release
+          if %errorlevel% neq 0 exit /b 1
+          dir ..\out\Release
+
+      - name: Save build cache
+        if: always() && steps.build.outcome != 'skipped' && steps.build.outcome != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\tdesktop\out
+          key: win-x64-out-${{ github.run_id }}
+
+      - name: AR Gram not built
+        if: inputs.only_libraries != true && steps.build.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::error::Сборка AR Gram не закончилась (ошибка или лимит времени). Готовая часть сохранена — следующий запуск продолжит."
+          exit 1
+
+      - name: Package
+        if: steps.build.outcome == 'success'
+        id: pkg
+        shell: pwsh
+        run: |
+          $out = "$env:TBUILD\tdesktop\out\Release"
+          $ver = (Select-String -Path "$env:TBUILD\tdesktop\Telegram\SourceFiles\core\version.h" -Pattern 'AppVersionStr = "([^"]+)"').Matches[0].Groups[1].Value
+          $full = "$ver.$env:GITHUB_RUN_NUMBER"
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item "$out\ARGram.exe" dist\portable\
+          Compress-Archive -Path dist\portable\* -DestinationPath "dist\ARGram-$full-portable.zip"
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $iscc) { choco install innosetup -y --no-progress | Out-Null; $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1 }
+            $isccPath = $iscc.FullName
+          } else { $isccPath = (Get-Command iscc).Source }
+          & $isccPath "/DAppVer=$full" "/DSrcExe=$out\ARGram.exe" "/DIconFile=$env:TBUILD\tdesktop\Telegram\Resources\art\icon256.ico" "/O$PWD\dist" "/FARGram-$full-setup" argram\desktop\installer\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist
+          "version=$full" >> $env:GITHUB_OUTPUT
+
+      - name: Publish release
+        if: steps.build.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-${{ github.run_number }}
+          name: AR Gram для Windows ${{ steps.pkg.outputs.version }}
+          make_latest: false
+          body: |
+            AR Gram для Windows (основа: AyuGram Desktop, GPL-3.0).
+            Установка: скачайте ARGram-…-setup.exe и запустите. Ярлык появится на рабочем столе.
+            Без установки: ARGram-…-portable.zip — распаковать и запустить ARGram.exe.
+          files: |
+            dist/*.exe
+            dist/*.zip

@@ -1,0 +1,139 @@
+From e9ec1cdf61c7993d880990afab521840aa899957 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:46:08 +0000
+Subject: [PATCH 10/19] AR Gram: date of the first message in the profile
+
+---
+ Telegram/SourceFiles/argram/argram_names.cpp  | 60 +++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_names.h    |  8 +++
+ .../info/profile/info_profile_actions.cpp     |  6 ++
+ 3 files changed, 74 insertions(+)
+
+diff --git a/Telegram/SourceFiles/argram/argram_names.cpp b/Telegram/SourceFiles/argram/argram_names.cpp
+index cb6412c..6bb1371 100644
+--- a/Telegram/SourceFiles/argram/argram_names.cpp
++++ b/Telegram/SourceFiles/argram/argram_names.cpp
+@@ -5,7 +5,10 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ #include "argram/argram_names.h"
+ 
+ #include "argram/argram_settings.h"
++#include "apiwrap.h"
+ #include "base/unixtime.h"
++#include "data/data_user.h"
++#include "main/main_session.h"
+ 
+ #include <QtCore/QDateTime>
+ 
+@@ -16,6 +19,15 @@ constexpr auto kMaxNames = 20;
+ 
+ int Version = 0;
+ 
++// peer -> date of the first message (0 if none), for this run.
++base::flat_map<PeerId, TimeId> FirstMessageDates;
++
++[[nodiscard]] TextWithEntities FirstMessageDateText(TimeId date) {
++	return TextWithEntities{ date
++		? base::unixtime::parse(date).toString(u"dd.MM.yyyy"_q)
++		: T(u"Вы ещё не переписывались"_q) };
++}
++
+ [[nodiscard]] QString NickKey(PeerId peer) {
+ 	return u"nick:"_q + QString::number(peer.value);
+ }
+@@ -104,4 +116,52 @@ QString DisplayName(PeerId peer, const QString &name) {
+ 	return result;
+ }
+ 
++rpl::producer<TextWithEntities> FirstMessageText(not_null<UserData*> user) {
++	const auto peerId = user->id;
++	if (const auto i = FirstMessageDates.find(peerId)
++		; i != end(FirstMessageDates)) {
++		return rpl::single(FirstMessageDateText(i->second));
++	}
++	return rpl::make_producer<TextWithEntities>([=](auto consumer) {
++		consumer.put_next(TextWithEntities{ QString::fromUtf8("\xE2\x80\xA6") });
++		const auto api = &user->session().api();
++		const auto requestId = api->request(MTPmessages_GetHistory(
++			user->input(),
++			MTP_int(1), // offset_id
++			MTP_int(0), // offset_date
++			MTP_int(-1), // add_offset
++			MTP_int(1), // limit
++			MTP_int(0), // max_id
++			MTP_int(0), // min_id
++			MTP_long(0) // hash
++		)).done([=](const MTPmessages_Messages &result) {
++			auto foundId = 0;
++			auto foundDate = TimeId(0);
++			result.match([](const MTPDmessages_messagesNotModified &) {
++			}, [&](const auto &data) {
++				for (const auto &message : data.vmessages().v) {
++					message.match([](const MTPDmessageEmpty &) {
++					}, [&](const auto &data) {
++						const auto id = data.vid().v;
++						const auto date = data.vdate().v;
++						if (date > 0 && (!foundId || id < foundId)) {
++							foundId = id;
++							foundDate = date;
++						}
++					});
++				}
++			});
++			FirstMessageDates[peerId] = foundDate;
++			consumer.put_next(FirstMessageDateText(foundDate));
++		}).fail([=] {
++			consumer.put_next(TextWithEntities{ QString::fromUtf8("\xE2\x80\x94") });
++		}).send();
++		auto lifetime = rpl::lifetime();
++		lifetime.add([=] {
++			api->request(requestId).cancel();
++		});
++		return lifetime;
++	});
++}
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_names.h b/Telegram/SourceFiles/argram/argram_names.h
+index 354443d..af0adfd 100644
+--- a/Telegram/SourceFiles/argram/argram_names.h
++++ b/Telegram/SourceFiles/argram/argram_names.h
+@@ -6,6 +6,10 @@ Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
+ 
+ #include "data/data_peer_id.h"
+ 
++#include "ui/text/text_entity.h"
++
++class UserData;
++
+ namespace ArGram {
+ 
+ void RememberName(PeerId peer, const QString &oldName);
+@@ -22,4 +26,8 @@ void SetHighlighted(PeerId peer, bool highlighted);
+ // Nickname (or the real name), with «⭐» for highlighted people.
+ [[nodiscard]] QString DisplayName(PeerId peer, const QString &name);
+ 
++// «Первое сообщение» in the profile: date of the first message in the chat.
++[[nodiscard]] rpl::producer<TextWithEntities> FirstMessageText(
++	not_null<UserData*> user);
++
+ } // namespace ArGram
+diff --git a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+index 736018d..4cc09b7 100644
+--- a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
++++ b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+@@ -1866,6 +1866,12 @@ Section DetailsFiller::makeInfo() {
+ 				rpl::single(ArGram::T(u"Раньше"_q)),
+ 				rpl::single(TextWithEntities{ former }));
+ 		}
++		if (!user->isSelf() && !user->isBot()) {
++			// AR Gram: date of the first message.
++			addInfoLine(
++				rpl::single(ArGram::T(u"Первое сообщение"_q)),
++				ArGram::FirstMessageText(user));
++		}
+ 		{
+ 			const auto dataCenter = getPeerDC(_peer);
+ 			const auto idLabel = dataCenter.isEmpty() ? u"ID"_q : dataCenter;
+-- 
+2.43.0
+

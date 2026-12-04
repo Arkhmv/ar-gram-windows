@@ -1,0 +1,371 @@
+From bcb2ec7987797e284e5df1ecbb171ef2bc65267a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:44:50 +0000
+Subject: [PATCH 09/19] AR Gram: settings for AR Gram features, pin chats above
+ the Telegram limit
+
+---
+ Telegram/CMakeLists.txt                       |  2 +
+ Telegram/SourceFiles/apiwrap.cpp              | 16 +++-
+ Telegram/SourceFiles/argram/argram_pins.cpp   | 91 +++++++++++++++++++
+ Telegram/SourceFiles/argram/argram_pins.h     | 36 ++++++++
+ .../ayu/ui/settings/settings_ayu.cpp          | 36 ++++++++
+ Telegram/SourceFiles/data/data_session.cpp    | 13 +++
+ .../SourceFiles/dialogs/dialogs_main_list.cpp |  5 +-
+ .../SourceFiles/window/window_peer_menu.cpp   | 15 +++
+ 8 files changed, 209 insertions(+), 5 deletions(-)
+ create mode 100644 Telegram/SourceFiles/argram/argram_pins.cpp
+ create mode 100644 Telegram/SourceFiles/argram/argram_pins.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 5793417..1959a89 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -118,6 +118,8 @@ set(ayugram_files
+         argram/argram_names.h
+         argram/argram_phone.cpp
+         argram/argram_phone.h
++        argram/argram_pins.cpp
++        argram/argram_pins.h
+         argram/argram_scam.cpp
+         argram/argram_scam.h
+         argram/argram_settings.cpp
+diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
+index 44041f5..71da5d7 100644
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -6,7 +6,9 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "apiwrap.h"
++
+ #include "argram/argram_chats.h" // AR Gram
++#include "argram/argram_pins.h" // AR Gram
+ 
+ #include "api/api_authorizations.h"
+ #include "api/api_attached_stickers.h"
+@@ -429,10 +431,16 @@ void ApiWrap::savePinnedOrder(Data::Folder *folder) {
+ 	};
+ 	auto peers = QVector<MTPInputDialogPeer>();
+ 	peers.reserve(order.size());
+-	ranges::transform(
+-		order,
+-		ranges::back_inserter(peers),
+-		input);
++	for (const auto &key : order) {
++		// AR Gram: chats pinned only in AR Gram stay off the server.
++		if (const auto history = key.history()) {
++			if (!folder
++				&& ArGram::IsLocalPin(_session, history->peer->id)) {
++				continue;
++			}
++		}
++		peers.push_back(input(key));
++	}
+ 	request(MTPmessages_ReorderPinnedDialogs(
+ 		MTP_flags(MTPmessages_ReorderPinnedDialogs::Flag::f_force),
+ 		MTP_int(folder ? folder->id() : 0),
+diff --git a/Telegram/SourceFiles/argram/argram_pins.cpp b/Telegram/SourceFiles/argram/argram_pins.cpp
+new file mode 100644
+index 0000000..409e9b5
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_pins.cpp
+@@ -0,0 +1,91 @@
++/*
++AR Gram for Windows: pin as many chats as you like. Telegram pins the first
++ones on its server; the ones above the limit are pinned only in AR Gram.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#include "argram/argram_pins.h"
++
++#include "argram/argram_settings.h"
++#include "data/data_session.h"
++#include "dialogs/dialogs_main_list.h"
++#include "dialogs/dialogs_pinned_list.h"
++#include "history/history.h"
++#include "main/main_session.h"
++
++namespace ArGram {
++namespace {
++
++[[nodiscard]] QString Key(not_null<Main::Session*> session) {
++	return u"pins:"_q + QString::number(session->userId().bare);
++}
++
++[[nodiscard]] std::vector<PeerId> List(not_null<Main::Session*> session) {
++	auto result = std::vector<PeerId>();
++	for (const auto &part : Value(Key(session)).split(',', Qt::SkipEmptyParts)) {
++		if (const auto value = part.toULongLong()) {
++			result.push_back(PeerId(value));
++		}
++	}
++	return result;
++}
++
++void Save(
++		not_null<Main::Session*> session,
++		const std::vector<PeerId> &list) {
++	auto parts = QStringList();
++	for (const auto &peer : list) {
++		parts.push_back(QString::number(peer.value));
++	}
++	SetValue(Key(session), parts.join(','));
++}
++
++} // namespace
++
++bool IsLocalPin(not_null<Main::Session*> session, PeerId peer) {
++	return ranges::contains(List(session), peer);
++}
++
++bool PinLocally(not_null<History*> history) {
++	if (!history->folderKnown() || history->folder()) {
++		return false;
++	}
++	const auto session = &history->session();
++	auto list = List(session);
++	if (list.size() >= kExtraLocalPins) {
++		return false;
++	}
++	if (!ranges::contains(list, history->peer->id)) {
++		list.push_back(history->peer->id);
++		Save(session, list);
++	}
++	history->owner().setChatPinned(history, FilterId(), true);
++	return true;
++}
++
++bool UnpinLocally(not_null<History*> history) {
++	const auto session = &history->session();
++	auto list = List(session);
++	const auto i = ranges::find(list, history->peer->id);
++	if (i == end(list)) {
++		return false;
++	}
++	list.erase(i);
++	Save(session, list);
++	if (history->folderKnown()) {
++		history->owner().setChatPinned(history, FilterId(), false);
++	}
++	return true;
++}
++
++void ReapplyLocalPins(not_null<Data::Session*> owner) {
++	const auto pinned = owner->chatsList(nullptr)->pinned();
++	for (const auto &peer : List(&owner->session())) {
++		if (const auto history = owner->historyLoaded(peer)) {
++			if (history->folderKnown() && !history->folder()) {
++				pinned->setPinned(history, true);
++			}
++		}
++	}
++}
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/argram/argram_pins.h b/Telegram/SourceFiles/argram/argram_pins.h
+new file mode 100644
+index 0000000..fb5a1ce
+--- /dev/null
++++ b/Telegram/SourceFiles/argram/argram_pins.h
+@@ -0,0 +1,36 @@
++/*
++AR Gram for Windows: pin as many chats as you like. Telegram pins the first
++ones on its server; the ones above the limit are pinned only in AR Gram.
++Based on AyuGram Desktop / Telegram Desktop, GPL-3.0.
++*/
++#pragma once
++
++#include "data/data_peer_id.h"
++
++class History;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Data {
++class Session;
++} // namespace Data
++
++namespace ArGram {
++
++// Room for local pins in the main chat list.
++inline constexpr auto kExtraLocalPins = 100;
++
++[[nodiscard]] bool IsLocalPin(not_null<Main::Session*> session, PeerId peer);
++
++// The server limit is reached: pin only in AR Gram. False if not possible.
++bool PinLocally(not_null<History*> history);
++
++// True if it was a local pin (then nothing is sent to Telegram).
++bool UnpinLocally(not_null<History*> history);
++
++// After Telegram sent its list of pinned chats: put the local ones back.
++void ReapplyLocalPins(not_null<Data::Session*> owner);
++
++} // namespace ArGram
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+index 7e8a25a..e4b7711 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_ayu.cpp
+@@ -6,6 +6,7 @@
+ // Copyright @Radolyn, 2026
+ #include "ayu/ui/settings/settings_ayu.h"
+ 
++#include "argram/argram_settings.h"
+ #include "lang_auto.h"
+ #include "ayu/ayu_settings.h"
+ #include "ayu/ui/ayu_userpic.h"
+@@ -678,6 +679,38 @@ void BuildOther(SectionBuilder &builder, AyuSectionBuilder &ayu) {
+ 	});
+ }
+ 
++void BuildArGram(SectionBuilder &builder, AyuSectionBuilder &ayu) {
++	builder.addSubsectionTitle(rpl::single(ArGram::T(u"Функции AR Gram"_q)));
++
++	const auto flag = [&](
++			const QString &key,
++			bool defaultValue,
++			const QString &title) {
++		ayu.addToggle({
++			.id = u"argram/"_q + key,
++			.title = rpl::single(title),
++			.getter = [=] { return ArGram::Flag(key, defaultValue); },
++			.setter = [=](bool value) { ArGram::SetFlag(key, value); },
++		});
++	};
++	flag(
++		u"hideJoinLeave"_q,
++		true,
++		ArGram::T(u"Скрывать «вступил / вышел» в группах"_q));
++	flag(
++		u"uzApostrophe"_q,
++		true,
++		ArGram::T(u"При наборе o' и g' сами превращаются в oʻ и gʻ"_q));
++	flag(
++		u"scamWarnings"_q,
++		true,
++		ArGram::T(u"Предупреждать о мошенниках в чатах с незнакомыми"_q));
++	flag(
++		u"hidePremium"_q,
++		true,
++		ArGram::T(u"Без Premium и звёзд (после перезапуска)"_q));
++}
++
+ const auto kMeta = BuildHelper({
+ 	.id = AyuGhost::Id(),
+ 	.parentId = AyuMain::Id(),
+@@ -694,6 +727,9 @@ const auto kMeta = BuildHelper({
+ 
+ 	ayu.addSectionDivider();
+ 	BuildOther(builder, ayu);
++
++	ayu.addSectionDivider();
++	BuildArGram(builder, ayu);
+ 	builder.addSkip();
+ });
+ 
+diff --git a/Telegram/SourceFiles/data/data_session.cpp b/Telegram/SourceFiles/data/data_session.cpp
+index 0ad8f1f..21d051d 100644
+--- a/Telegram/SourceFiles/data/data_session.cpp
++++ b/Telegram/SourceFiles/data/data_session.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "data/data_session.h"
+ 
++#include "argram/argram_pins.h"
+ #include "main/main_session.h"
+ #include "main/main_session_settings.h"
+ #include "main/main_app_config.h"
+@@ -2797,6 +2798,15 @@ void Session::setPinnedFromEntryList(Dialogs::Key key, bool pinned) {
+ 	Expects(key.entry()->folderKnown());
+ 
+ 	const auto list = chatsListFor(key.entry())->pinned();
++	if (!pinned) {
++		// AR Gram: keep chats pinned only in AR Gram.
++		if (const auto history = key.history()) {
++			if (!history->folder()
++				&& ArGram::IsLocalPin(_session, history->peer->id)) {
++				pinned = true;
++			}
++		}
++	}
+ 	if (pinned) {
+ 		list->addPinned(key);
+ 	} else {
+@@ -2827,6 +2837,9 @@ void Session::applyPinnedChats(
+ 		});
+ 	}
+ 	chatsList(folder)->pinned()->applyList(this, list);
++	if (!folder) {
++		ArGram::ReapplyLocalPins(this); // AR Gram
++	}
+ 	notifyPinnedDialogsOrderUpdated();
+ }
+ 
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_main_list.cpp b/Telegram/SourceFiles/dialogs/dialogs_main_list.cpp
+index cd8aff9..1c2a564 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_main_list.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_main_list.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "dialogs/dialogs_main_list.h"
++#include "argram/argram_pins.h"
+ 
+ #include "data/data_changes.h"
+ #include "data/data_session.h"
+@@ -28,7 +29,9 @@ MainList::MainList(
+ 	std::move(
+ 		pinnedLimit
+ 	) | rpl::on_next([=](int limit) {
+-		_pinned.setLimit(std::max(limit, 1));
++		// AR Gram: room for chats pinned only in AR Gram.
++		_pinned.setLimit(std::max(limit, 1)
++			+ (_filterId ? 0 : ArGram::kExtraLocalPins));
+ 	}, _lifetime);
+ 
+ 	session->changes().realtimeNameUpdates(
+diff --git a/Telegram/SourceFiles/window/window_peer_menu.cpp b/Telegram/SourceFiles/window/window_peer_menu.cpp
+index 8b1a15d..9a0f706 100644
+--- a/Telegram/SourceFiles/window/window_peer_menu.cpp
++++ b/Telegram/SourceFiles/window/window_peer_menu.cpp
+@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "window/window_peer_menu.h"
+ #include "argram/argram_settings.h" // AR Gram
+ #include "argram/argram_menu.h" // AR Gram
++#include "argram/argram_pins.h" // AR Gram
+ 
+ #include "base/call_delayed.h"
+ #include "menu/menu_check_item.h"
+@@ -417,6 +418,10 @@ bool PinnedLimitReached(
+ 		history->session().api().savePinnedOrder(folder);
+ 	} else if (folder) {
+ 		controller->show(Box(FolderPinsLimitBox, &history->session()));
++	} else if (ArGram::PinLocally(history)) {
++		controller->showToast(ArGram::T(
++			u"Закреплено в AR Gram (сверх лимита Telegram)"_q));
++		controller->content()->dialogsToUp();
+ 	} else {
+ 		controller->show(Box(PinsLimitBox, &history->session()));
+ 	}
+@@ -448,6 +453,16 @@ void TogglePinnedThread(
+ 	if (isPinned && PinnedLimitReached(controller, entry)) {
+ 		return;
+ 	}
++	if (!isPinned) {
++		if (const auto history = entry->asHistory()) {
++			if (ArGram::UnpinLocally(history)) { // AR Gram local pin.
++				if (onToggled) {
++					onToggled();
++				}
++				return;
++			}
++		}
++	}
+ 
+ 	owner->setChatPinned(entry, FilterId(), isPinned);
+ 	if (const auto history = entry->asHistory()) {
+-- 
+2.43.0
+
