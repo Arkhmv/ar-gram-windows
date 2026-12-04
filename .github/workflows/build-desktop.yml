@@ -225,6 +225,10 @@ jobs:
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
           if %errorlevel% neq 0 exit /b 1
           rem One project at a time (memory).
+          rem No .pdb for the final exe: it is several GB, fills the disk and is not needed
+          rem (crash reports are off).
+          set _LINK_=/DEBUG:NONE
+          for /f "tokens=3" %%a in ('dir C:\ ^| find "bytes free"') do echo Free on C: %%a bytes
           cmake --build ..\out --config Release
           if %errorlevel% neq 0 exit /b 1
           dir ..\out\Release
