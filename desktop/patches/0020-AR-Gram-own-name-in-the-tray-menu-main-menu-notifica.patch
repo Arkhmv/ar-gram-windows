@@ -1,0 +1,137 @@
+From e97bcd6364b661f44a8c96d49fb40e21db1f021c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 04:23:36 +0000
+Subject: [PATCH] AR Gram: own name in the tray menu, main menu, notifications
+ and version lines
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RtwkjkqQ1XKCQArdJ6Yy82
+---
+ Telegram/SourceFiles/ayu/ui/settings/settings_main.cpp        | 2 +-
+ Telegram/SourceFiles/core/application.cpp                     | 2 +-
+ Telegram/SourceFiles/core/crash_report_window.cpp             | 2 +-
+ Telegram/SourceFiles/intro/intro_widget.cpp                   | 2 +-
+ .../SourceFiles/settings/sections/settings_notifications.cpp  | 2 +-
+ Telegram/SourceFiles/tray.cpp                                 | 4 ++--
+ Telegram/SourceFiles/window/notifications_manager_default.cpp | 2 +-
+ Telegram/SourceFiles/window/window_main_menu.cpp              | 4 ++--
+ 8 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/Telegram/SourceFiles/ayu/ui/settings/settings_main.cpp b/Telegram/SourceFiles/ayu/ui/settings/settings_main.cpp
+index fdae595..6a4686a 100644
+--- a/Telegram/SourceFiles/ayu/ui/settings/settings_main.cpp
++++ b/Telegram/SourceFiles/ayu/ui/settings/settings_main.cpp
+@@ -70,7 +70,7 @@ void BuildVersionInfo(SectionBuilder &builder) {
+ 			.widget = object_ptr<Ui::FlatLabel>(
+ 				ctx.container,
+ 				rpl::single(
+-					QString("AyuGram Desktop v")
++					QString("AR Gram v")
+ 					+ QString::fromLatin1(AppVersionStr)),
+ 				st::boxTitle),
+ 			.align = style::al_top,
+diff --git a/Telegram/SourceFiles/core/application.cpp b/Telegram/SourceFiles/core/application.cpp
+index 6178f5d..f03f969 100644
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -2054,7 +2054,7 @@ void Application::RegisterUrlScheme() {
+ 		.arguments = arguments,
+ 		.protocol = u"tg"_q,
+ 		.protocolName = u"Telegram Link"_q,
+-		.shortAppName = u"AyuGram"_q,
++		.shortAppName = u"AR Gram"_q,
+ 		.longAppName = QCoreApplication::applicationName(),
+ 		.displayAppName = AppName.utf16(),
+ 		.displayAppDescription = AppName.utf16(),
+diff --git a/Telegram/SourceFiles/core/crash_report_window.cpp b/Telegram/SourceFiles/core/crash_report_window.cpp
+index 12298a1..470ca07 100644
+--- a/Telegram/SourceFiles/core/crash_report_window.cpp
++++ b/Telegram/SourceFiles/core/crash_report_window.cpp
+@@ -44,7 +44,7 @@ PreLaunchWindow::PreLaunchWindow(QString title) {
+ 	setWindowIcon(Window::CreateIcon());
+ 	setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint | Qt::WindowCloseButtonHint);
+ 
+-	setWindowTitle(title.isEmpty() ? u"AyuGram"_q : title);
++	setWindowTitle(title.isEmpty() ? u"AR Gram"_q : title);
+ 
+ 	QPalette p(palette());
+ 	p.setColor(QPalette::Window, QColor(255, 255, 255));
+diff --git a/Telegram/SourceFiles/intro/intro_widget.cpp b/Telegram/SourceFiles/intro/intro_widget.cpp
+index 7679784..c582f88 100644
+--- a/Telegram/SourceFiles/intro/intro_widget.cpp
++++ b/Telegram/SourceFiles/intro/intro_widget.cpp
+@@ -179,7 +179,7 @@ Widget::Widget(
+ 		}, lifetime());
+ 	}
+ 
+-	_footer->setText(QString("AyuGram Desktop v%1").arg(currentVersionText()));
++	_footer->setText(QString("AR Gram v%1").arg(currentVersionText()));
+ }
+ 
+ rpl::producer<> Widget::showSettingsRequested() const {
+diff --git a/Telegram/SourceFiles/settings/sections/settings_notifications.cpp b/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
+index f31a515..e3a6fda 100644
+--- a/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
+@@ -517,7 +517,7 @@ void NotificationsCount::prepareNotificationSampleLarge() {
+ 		p.setPen(st::dialogsNameFg);
+ 		p.setFont(st::msgNameFont);
+ 
+-		auto notifyTitle = st::msgNameFont->elided(u"AyuGram Desktop"_q, rectForName.width());
++		auto notifyTitle = st::msgNameFont->elided(u"AR Gram"_q, rectForName.width());
+ 		p.drawText(rectForName.left(), rectForName.top() + st::msgNameFont->ascent, notifyTitle);
+ 
+ 		st::notifyClose.icon.paint(p, w - st::notifyClosePos.x() - st::notifyClose.width + st::notifyClose.iconPosition.x(), st::notifyClosePos.y() + st::notifyClose.iconPosition.y(), w);
+diff --git a/Telegram/SourceFiles/tray.cpp b/Telegram/SourceFiles/tray.cpp
+index 3ea2e08..9b4d873 100644
+--- a/Telegram/SourceFiles/tray.cpp
++++ b/Telegram/SourceFiles/tray.cpp
+@@ -85,7 +85,7 @@ void Tray::rebuildMenu() {
+ 			_activeForTrayIconAction = Core::App().isActiveForTrayMenu();
+ 			return _activeForTrayIconAction
+ 				? tr::lng_minimize_to_tray(tr::now)
+-				: tr::lng_open_from_tray(tr::now).replace("Telegram", "AyuGram");
++				: tr::lng_open_from_tray(tr::now).replace("Telegram", "AR Gram");
+ 		});
+ 
+ 		_tray.addAction(
+@@ -153,7 +153,7 @@ void Tray::rebuildMenu() {
+ 	auto quitText = _textUpdates.events(
+ 	) | rpl::map([=]
+ 	{
+-		return tr::lng_quit_from_tray(tr::now).replace("Telegram", "AyuGram");
++		return tr::lng_quit_from_tray(tr::now).replace("Telegram", "AR Gram");
+ 	});
+ 	_tray.addAction(std::move(quitText), [] { Core::Quit(); });
+ 
+diff --git a/Telegram/SourceFiles/window/notifications_manager_default.cpp b/Telegram/SourceFiles/window/notifications_manager_default.cpp
+index b1e6887..c7cf4af 100644
+--- a/Telegram/SourceFiles/window/notifications_manager_default.cpp
++++ b/Telegram/SourceFiles/window/notifications_manager_default.cpp
+@@ -1025,7 +1025,7 @@ void Notification::updateNotifyDisplay() {
+ 				: TextWithEntities{ name };
+ 		};
+ 		auto title = options.hideNameAndPhoto
+-			? TextWithEntities{ u"AyuGram Desktop"_q }
++			? TextWithEntities{ u"AR Gram"_q }
+ 			: reminder
+ 			? tr::lng_notification_reminder(tr::now, tr::marked)
+ 			: topicWithChat();
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index db69a4c..2cb642e 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -395,8 +395,8 @@ MainMenu::MainMenu(
+ 	parentResized();
+ 
+ 	_telegram->setMarkedText(tr::link(
+-		u"AyuGram Desktop"_q,
+-		u"https://ayugram.one"_q));
++		u"AR Gram"_q,
++		u"https://github.com/Arkhmv/ar-gram-windows"_q));
+ 	_telegram->setLinksTrusted();
+ 	// The canary version is too long for the "Version {version}" form.
+ 	_version->setMarkedText(
+-- 
+2.43.0
+
