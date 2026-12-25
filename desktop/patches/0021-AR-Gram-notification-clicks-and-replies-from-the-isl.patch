@@ -1,0 +1,153 @@
+From 80543304ee88607c4b70ba4e34a3cedbca013a38 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:28:55 +0500
+Subject: [PATCH] AR Gram: notification clicks and replies from the island
+
+A hidden window ARGramToastBridge takes WM_COPYDATA from the island on the same computer and handles it like a click on the toast: open the chat, mark as read, reply.
+---
+ .../win/notifications_manager_win.cpp         |  6 +-
+ .../platform/win/windows_toast_activator.cpp  | 73 +++++++++++++++++++
+ .../platform/win/windows_toast_activator.h    |  4 +
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/Telegram/SourceFiles/platform/win/notifications_manager_win.cpp b/Telegram/SourceFiles/platform/win/notifications_manager_win.cpp
+index c3f36b5..8e7355a 100644
+--- a/Telegram/SourceFiles/platform/win/notifications_manager_win.cpp
++++ b/Telegram/SourceFiles/platform/win/notifications_manager_win.cpp
+@@ -117,6 +117,7 @@ bool init() {
+ 			LOG(("App Error: Object registration failed."));
+ 		}
+ 	}
++	StartToastBridge();
+ 	if (!AppUserModelId::ValidateShortcut()) {
+ 		LOG(("App Error: Shortcut validation failed."));
+ 		return false;
+@@ -638,7 +639,7 @@ void Manager::Private::handleActivation(const ToastActivation &activation) {
+ 	const auto parsed = qthelp::url_parse_params(activation.args);
+ 	const auto pid = parsed.value("pid").toULong();
+ 	const auto my = GetCurrentProcessId();
+-	if (pid != my) {
++	if (pid != my && !activation.bridge) {
+ 		DEBUG_LOG(("Toast Info: "
+ 			"Got activation \"%1\", my %2, activating %3."
+ 			).arg(activation.args
+@@ -676,7 +677,8 @@ void Manager::Private::handleActivation(const ToastActivation &activation) {
+ 		}
+ 	}
+ 	const auto i = _notifications.find(id.contextId);
+-	if (i == _notifications.cend() || !i->second.contains(id.msgId)) {
++	if (!activation.bridge
++		&& (i == _notifications.cend() || !i->second.contains(id.msgId))) {
+ 		return;
+ 	}
+ 
+diff --git a/Telegram/SourceFiles/platform/win/windows_toast_activator.cpp b/Telegram/SourceFiles/platform/win/windows_toast_activator.cpp
+index 415d4c7..ea5c294 100644
+--- a/Telegram/SourceFiles/platform/win/windows_toast_activator.cpp
++++ b/Telegram/SourceFiles/platform/win/windows_toast_activator.cpp
+@@ -16,8 +16,50 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ namespace {
+ 
++constexpr auto kBridgeClass = L"ARGramToastBridge";
++constexpr auto kBridgeKind = ULONG_PTR(0x41524742);
++constexpr auto kBridgeLimit = DWORD(64 * 1024);
++
+ rpl::event_stream<ToastActivation> GlobalToastActivations;
+ 
++// WM_COPYDATA, UTF-8: the "launch" or "arguments" string of the toast,
++// then, for a reply, a zero byte and the text.
++LRESULT CALLBACK BridgeProc(
++		HWND window,
++		UINT message,
++		WPARAM wParam,
++		LPARAM lParam) {
++	if (message != WM_COPYDATA) {
++		return DefWindowProcW(window, message, wParam, lParam);
++	}
++	const auto copy = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
++	if (!copy
++		|| copy->dwData != kBridgeKind
++		|| !copy->lpData
++		|| !copy->cbData
++		|| copy->cbData > kBridgeLimit) {
++		return FALSE;
++	}
++	const auto bytes = QByteArray(
++		static_cast<const char*>(copy->lpData),
++		int(copy->cbData));
++	const auto split = bytes.indexOf('\0');
++	auto activation = ToastActivation();
++	activation.bridge = true;
++	activation.args = QString::fromUtf8(
++		(split < 0) ? bytes : bytes.left(split));
++	if (split >= 0) {
++		auto reply = ToastActivation::UserInput();
++		reply.key = QString::fromLatin1("fastReply");
++		reply.value = QString::fromUtf8(bytes.mid(split + 1));
++		activation.input.push_back(std::move(reply));
++	}
++	crl::on_main([activation = std::move(activation)]() mutable {
++		GlobalToastActivations.fire(std::move(activation));
++	});
++	return TRUE;
++}
++
+ } // namespace
+ 
+ QString ToastActivation::String(LPCWSTR value) {
+@@ -89,4 +131,35 @@ rpl::producer<ToastActivation> ToastActivations() {
+ 	return GlobalToastActivations.events();
+ }
+ 
++void StartToastBridge() {
++	static auto Started = false;
++	if (Started) {
++		return;
++	}
++	Started = true;
++
++	const auto instance = GetModuleHandleW(nullptr);
++	auto info = WNDCLASSEXW();
++	info.cbSize = sizeof(info);
++	info.lpfnWndProc = BridgeProc;
++	info.hInstance = instance;
++	info.lpszClassName = kBridgeClass;
++	if (!RegisterClassExW(&info)
++		|| !CreateWindowExW(
++			0,
++			kBridgeClass,
++			L"",
++			0,
++			0,
++			0,
++			0,
++			0,
++			HWND_MESSAGE,
++			nullptr,
++			instance,
++			nullptr)) {
++		LOG(("App Error: Toast bridge failed to start."));
++	}
++}
++
+ CoCreatableClass(ToastActivator);
+diff --git a/Telegram/SourceFiles/platform/win/windows_toast_activator.h b/Telegram/SourceFiles/platform/win/windows_toast_activator.h
+index 0c85942..404f449 100644
+--- a/Telegram/SourceFiles/platform/win/windows_toast_activator.h
++++ b/Telegram/SourceFiles/platform/win/windows_toast_activator.h
+@@ -46,7 +46,11 @@ struct ToastActivation {
+ 	};
+ 	QString args;
+ 	std::vector<UserInput> input;
++	bool bridge = false; // Came from the AR Gram island on the same computer.
+ 
+ 	[[nodiscard]] static QString String(LPCWSTR value);
+ };
+ [[nodiscard]] rpl::producer<ToastActivation> ToastActivations();
++
++// Hidden window that takes notification clicks and replies from the island.
++void StartToastBridge();
+-- 
+2.43.0
+
