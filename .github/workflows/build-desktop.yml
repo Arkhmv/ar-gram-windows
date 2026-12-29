@@ -195,6 +195,17 @@ jobs:
           echo "::error::Библиотеки ещё не готовы (первая сборка очень долгая). Прогресс сохранён — запустите workflow ещё раз."
           exit 1
 
+      # AR Gram is built in Release only. The Debug libraries stay in the cache above, but here they
+      # take the space the compiler needs (C1085 "No space left on device" in run 6).
+      - name: Remove Debug libraries before the build
+        if: inputs.only_libraries != true
+        shell: bash
+        run: |
+          df -h "$LibrariesPath" | tail -1
+          du -sh "$LibrariesPath" || true
+          find "$LibrariesPath/" -type f -ipath '*/debug/*' '(' -name '*.lib' -o -name '*.a' -o -name '*.pdb' -o -name '*.obj' ')' -delete || true
+          df -h "$LibrariesPath" | tail -1
+
       # Compiled objects are cached too: the full compile takes about 4 hours, close to the
       # 6 h job limit, so a run that stops continues from where the previous one ended.
       - name: Restore build cache
