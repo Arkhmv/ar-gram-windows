@@ -1,0 +1,169 @@
+From fa31f7ff11de43ffd5815ed42b397f0983a97d86 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:48:52 +0000
+Subject: [PATCH] AR Gram: forward the whole post with its text, forward with
+ author in the message menu
+
+---
+ Telegram/SourceFiles/argram/argram_uz.cpp     |  1 +
+ .../history/history_inner_widget.cpp          | 22 +++++++++++++++-
+ .../history/history_inner_widget.h            |  1 +
+ .../view/history_view_context_menu.cpp        | 26 ++++++++++++-------
+ .../media/view/media_view_overlay_widget.cpp  |  9 +++----
+ 5 files changed, 44 insertions(+), 15 deletions(-)
+
+diff --git a/Telegram/SourceFiles/argram/argram_uz.cpp b/Telegram/SourceFiles/argram/argram_uz.cpp
+index 5092a9c..bb1e715 100644
+--- a/Telegram/SourceFiles/argram/argram_uz.cpp
++++ b/Telegram/SourceFiles/argram/argram_uz.cpp
+@@ -59,6 +59,7 @@ const base::flat_map<QString, QString> &UzbekTexts() {
+ 		{ u"Перевести на английский"_q, u"Inglizchaga tarjima qilish"_q },
+ 		{ u"Перевести на русский"_q, u"Ruschaga tarjima qilish"_q },
+ 		{ u"Перевести на узбекский"_q, u"Oʻzbekchaga tarjima qilish"_q },
++		{ u"Переслать с автором"_q, u"Muallifi bilan uzatish"_q },
+ 		{ u"Повторите PIN-код"_q, u"PIN-kodni takrorlang"_q },
+ 		{ u"Повторять каждый месяц"_q, u"Har oy takrorlash"_q },
+ 		{ u"Погода"_q, u"Ob-havo"_q },
+diff --git a/Telegram/SourceFiles/history/history_inner_widget.cpp b/Telegram/SourceFiles/history/history_inner_widget.cpp
+index 91eca6f..0193bf8 100644
+--- a/Telegram/SourceFiles/history/history_inner_widget.cpp
++++ b/Telegram/SourceFiles/history/history_inner_widget.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/history_inner_widget.h"
+ #include "argram/argram_messages.h" // AR Gram
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "api/api_polls.h"
+ #include "chat_helpers/stickers_emoji_pack.h"
+@@ -3543,7 +3544,12 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
+ 			if (isUponSelected != -2) {
+ 				if (item->allowsForward() && !IsAnchoredEphemeral(item)) {
+ 					_menu->addAction(tr::lng_context_forward_msg(tr::now), [=] {
+-						forwardItem(itemId);
++						// AR Gram: the whole post, the text of an album
++						// may belong to another photo of it.
++						forwardAsGroup(itemId);
++					}, &st::menuIconForward);
++					_menu->addAction(ArGram::T(u"Переслать с автором"_q), [=] {
++						forwardWithAuthor(itemId);
+ 					}, &st::menuIconForward);
+ 				}
+ 				if (HistoryView::CanAddOfferToMessage(item)) {
+@@ -3863,6 +3869,9 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
+ 					_menu->addAction(tr::lng_context_forward_msg(tr::now), [=] {
+ 						forwardAsGroup(itemId);
+ 					}, &st::menuIconForward);
++					_menu->addAction(ArGram::T(u"Переслать с автором"_q), [=] {
++						forwardWithAuthor(itemId);
++					}, &st::menuIconForward);
+ 				}
+ 				if (HistoryView::CanAddOfferToMessage(item)) {
+ 					_menu->addAction(tr::lng_context_add_offer(tr::now), [=] {
+@@ -6332,6 +6341,17 @@ void HistoryInner::forwardAsGroup(FullMsgId itemId) {
+ 	}
+ }
+ 
++void HistoryInner::forwardWithAuthor(FullMsgId itemId) {
++	if (const auto item = session().data().message(itemId)) {
++		Window::ShowForwardMessagesBox(
++			_controller,
++			Data::ForwardDraft{
++				.ids = session().data().itemOrItsGroup(item),
++				.options = Data::ForwardOptions::PreserveInfo,
++			});
++	}
++}
++
+ void HistoryInner::deleteItem(FullMsgId itemId) {
+ 	if (const auto item = session().data().message(itemId)) {
+ 		deleteItem(item);
+diff --git a/Telegram/SourceFiles/history/history_inner_widget.h b/Telegram/SourceFiles/history/history_inner_widget.h
+index 326f7e5..27f49d7 100644
+--- a/Telegram/SourceFiles/history/history_inner_widget.h
++++ b/Telegram/SourceFiles/history/history_inner_widget.h
+@@ -528,6 +528,7 @@ private:
+ 	void extendAccessibilitySelection(int oldIndex, int newIndex);
+ 	void forwardItem(FullMsgId itemId);
+ 	void forwardAsGroup(FullMsgId itemId);
++	void forwardWithAuthor(FullMsgId itemId); // AR Gram
+ 	void deleteItem(not_null<HistoryItem*> item);
+ 	void deleteItem(FullMsgId itemId);
+ 	void deleteAsGroup(FullMsgId itemId);
+diff --git a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+index edf8dbc..9fce822 100644
+--- a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "history/view/history_view_context_menu.h"
+ #include "argram/argram_messages.h" // AR Gram
++#include "argram/argram_settings.h" // AR Gram
+ 
+ #include "api/api_attached_stickers.h"
+ #include "api/api_editing.h"
+@@ -607,12 +608,11 @@ bool AddForwardMessageAction(
+ 		return false;
+ 	}
+ 	const auto owner = &item->history()->owner();
+-	const auto asGroup = (request.pointState != PointState::GroupPart);
+-	if (asGroup) {
+-		if (const auto group = owner->groups().find(item)) {
+-			if (!ranges::all_of(group->items, &HistoryItem::allowsForward)) {
+-				return false;
+-			}
++	// AR Gram: always the whole post, the text of an album
++	// may belong to another photo of it.
++	if (const auto group = owner->groups().find(item)) {
++		if (!ranges::all_of(group->items, &HistoryItem::allowsForward)) {
++			return false;
+ 		}
+ 	}
+ 	const auto itemId = item->fullId();
+@@ -620,9 +620,17 @@ bool AddForwardMessageAction(
+ 		if (const auto item = owner->message(itemId)) {
+ 			Window::ShowForwardMessagesBox(
+ 				request.navigation,
+-				(asGroup
+-					? owner->itemOrItsGroup(item)
+-					: MessageIdsList{ 1, itemId }));
++				owner->itemOrItsGroup(item));
++		}
++	}, &st::menuIconForward);
++	menu->addAction(ArGram::T(u"Переслать с автором"_q), [=] {
++		if (const auto item = owner->message(itemId)) {
++			Window::ShowForwardMessagesBox(
++				request.navigation,
++				Data::ForwardDraft{
++					.ids = owner->itemOrItsGroup(item),
++					.options = Data::ForwardOptions::PreserveInfo,
++				});
+ 		}
+ 	}, &st::menuIconForward);
+ 	return true;
+diff --git a/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp b/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp
+index ed1ae48..96b32d6 100644
+--- a/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp
++++ b/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp
+@@ -3602,14 +3602,13 @@ void OverlayWidget::forwardMedia() {
+ 	if (active.empty()) {
+ 		return;
+ 	}
+-	const auto id = (_message && _message->allowsForward())
+-		? _message->fullId()
+-		: FullMsgId();
+-	if (id) {
++	if (_message && _message->allowsForward()) {
++		// AR Gram: the whole post, not one photo without its text.
++		auto ids = _session->data().itemOrItsGroup(_message);
+ 		if (!_windowed) {
+ 			close();
+ 		}
+-		Window::ShowForwardMessagesBox(active.front(), { 1, id });
++		Window::ShowForwardMessagesBox(active.front(), std::move(ids));
+ 	}
+ }
+ 
+-- 
+2.43.0
+
